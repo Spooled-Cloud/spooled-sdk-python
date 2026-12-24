@@ -16,7 +16,7 @@ The checks below are release evidence, not proof of a live backend deployment. T
 - [ ] `CHANGELOG.md` contains `## [X.Y.Z] - YYYY-MM-DD`.
 - [ ] Release-specific version references in `README.md`, `docs/`, and release-contract tests are synchronized or intentionally version-neutral.
 - [ ] `uv lock --check`, lint, type checks, unit tests, build, and `twine check dist/*` succeed.
-- [ ] Checked-in protobuf/gRPC stubs are regenerated from `proto/spooled.proto` with the locked tools and produce no unexpected diff.
+- [ ] Checked-in protobuf/gRPC stubs are regenerated from `proto/spooled.proto` with `grpcio-tools==1.80.0` and produce no unexpected diff (a newer generator raises the lowest `grpcio` and `protobuf` the stubs accept).
 - [ ] Declared `grpcio` and `protobuf` floors satisfy the runtime versions embedded in the generated stubs.
 - [ ] A clean install of the built wheel reports `spooled.__version__ == "X.Y.Z"`, sends `spooled-python/X.Y.Z`, and imports the generated gRPC modules.
 

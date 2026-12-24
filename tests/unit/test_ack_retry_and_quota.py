@@ -113,7 +113,7 @@ class TestAckRetries:
     @pytest.mark.parametrize("status", [400, 401, 403, 404, 409])
     def test_ack_is_not_retried_on_other_4xx(self, status: int) -> None:
         route = respx.post(f"{API}/jobs/j1/complete").mock(
-            return_value=httpx.Response(status, json={"message": "no"})
+            return_value=httpx.Response(status, json={"code": "REFUSED", "message": "no"})
         )
         with _client() as client, pytest.raises(SpooledError):
             client.jobs.complete("j1", COMPLETE)

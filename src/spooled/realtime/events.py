@@ -4,6 +4,7 @@ Real-time event types for Spooled SDK.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -80,6 +81,10 @@ class RealtimeEvent(BaseModel):
                 return None
             # Accept RFC 3339 with a trailing 'Z'.
             normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+            # The server sends up to nine digits; Python 3.10 reads 3 or 6 only.
+            normalized = re.sub(
+                r"\.(\d+)", lambda digits: "." + digits[1][:6].ljust(6, "0"), normalized
+            )
             try:
                 return datetime.fromisoformat(normalized)
             except ValueError:

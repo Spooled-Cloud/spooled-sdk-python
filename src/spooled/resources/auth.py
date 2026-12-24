@@ -17,6 +17,7 @@ from spooled.types.auth import (
     StartEmailLoginResponse,
     ValidateParams,
     ValidateResponse,
+    VerifyEmailLoginResponse,
 )
 
 
@@ -66,10 +67,24 @@ class AuthResource(BaseResource):
         data = self._http.post("/auth/validate", params.model_dump(exclude_none=True))
         return ValidateResponse.model_validate(data)
 
-    def start_email_login(self, email: str) -> StartEmailLoginResponse:
-        """Start email login flow."""
-        data = self._http.post("/auth/email/start", {"email": email})
+    def start_email_login(
+        self, email: str, turnstile_token: str | None = None
+    ) -> StartEmailLoginResponse:
+        """Start email login flow: sends a 6-digit code to the address.
+
+        ``turnstile_token`` is needed when the server checks visitors with
+        Cloudflare Turnstile. Finish with :meth:`verify_email_login`.
+        """
+        body = {"email": email}
+        if turnstile_token is not None:
+            body["turnstile_token"] = turnstile_token
+        data = self._http.post("/auth/email/start", body)
         return StartEmailLoginResponse.model_validate(data)
+
+    def verify_email_login(self, email: str, code: str) -> VerifyEmailLoginResponse:
+        """Finish email login with the code from the email."""
+        data = self._http.post("/auth/email/verify", {"email": email, "code": code})
+        return VerifyEmailLoginResponse.model_validate(data)
 
     def check_email(self, email: str) -> CheckEmailResponse:
         """Check whether email signup is open (GET /auth/check-email).
@@ -122,10 +137,24 @@ class AsyncAuthResource(AsyncBaseResource):
         data = await self._http.post("/auth/validate", params.model_dump(exclude_none=True))
         return ValidateResponse.model_validate(data)
 
-    async def start_email_login(self, email: str) -> StartEmailLoginResponse:
-        """Start email login flow."""
-        data = await self._http.post("/auth/email/start", {"email": email})
+    async def start_email_login(
+        self, email: str, turnstile_token: str | None = None
+    ) -> StartEmailLoginResponse:
+        """Start email login flow: sends a 6-digit code to the address.
+
+        ``turnstile_token`` is needed when the server checks visitors with
+        Cloudflare Turnstile. Finish with :meth:`verify_email_login`.
+        """
+        body = {"email": email}
+        if turnstile_token is not None:
+            body["turnstile_token"] = turnstile_token
+        data = await self._http.post("/auth/email/start", body)
         return StartEmailLoginResponse.model_validate(data)
+
+    async def verify_email_login(self, email: str, code: str) -> VerifyEmailLoginResponse:
+        """Finish email login with the code from the email."""
+        data = await self._http.post("/auth/email/verify", {"email": email, "code": code})
+        return VerifyEmailLoginResponse.model_validate(data)
 
     async def check_email(self, email: str) -> CheckEmailResponse:
         """Check whether email signup is open (GET /auth/check-email).

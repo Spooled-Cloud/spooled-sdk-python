@@ -9,6 +9,8 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
+from spooled.types.common import AwareDatetime, ResponseModel
+
 # Backend workflow job payload is serde_json::Value (any JSON).
 JsonValue = Any
 
@@ -17,7 +19,7 @@ JsonValue = Any
 WorkflowStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
 
 
-class WorkflowResponse(BaseModel):
+class WorkflowResponse(ResponseModel):
     """Workflow response model."""
 
     id: str
@@ -69,11 +71,13 @@ class WorkflowJobDefinition(BaseModel):
     priority: int | None = Field(default=None, ge=-100, le=100)
     max_retries: int | None = Field(default=None, ge=0, le=100)
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    # With a time zone. A time without one is refused, not guessed.
+    expires_at: AwareDatetime | None = None
 
     model_config = {"extra": "forbid"}
 
 
-class WorkflowJobMapping(BaseModel):
+class WorkflowJobMapping(ResponseModel):
     """Mapping from job key to job ID."""
 
     key: str
@@ -91,7 +95,7 @@ class CreateWorkflowParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class CreateWorkflowResponse(BaseModel):
+class CreateWorkflowResponse(ResponseModel):
     """Response from creating a workflow.
 
     Backend ``CreateWorkflowResponse`` also sends ``status`` (usually
@@ -113,7 +117,7 @@ class ListWorkflowsParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class JobDependency(BaseModel):
+class JobDependency(ResponseModel):
     """A job dependency edge from GET /jobs/{id}/dependencies."""
 
     job_id: str
@@ -130,13 +134,15 @@ class JobDependency(BaseModel):
         return self
 
 
-class JobWithDependencies(BaseModel):
+class JobWithDependencies(ResponseModel):
     """Job with its dependencies."""
 
     job_id: str
     dependencies: list[JobDependency] = Field(default_factory=list)
     dependents: list[JobDependency] = Field(default_factory=list)
-    dependency_mode: Literal["all", "any"] | str = "all"
+    # The API does not say it here, then this is only its default. The job
+    # itself has the real one (``jobs.get``).
+    dependency_mode: Literal["all", "any"] | str | None = "all"
     dependencies_met: bool = False
 
 
@@ -156,7 +162,7 @@ class AddDependenciesParams(BaseModel):
         }
 
 
-class AddDependenciesResponse(BaseModel):
+class AddDependenciesResponse(ResponseModel):
     """Response from adding dependencies."""
 
     model_config = ConfigDict(populate_by_name=True)
@@ -169,7 +175,7 @@ class AddDependenciesResponse(BaseModel):
     job_id: str | None = None
 
 
-class WorkflowJobError(BaseModel):
+class WorkflowJobError(ResponseModel):
     """Error on a workflow job (`JobErrorResponse`)."""
 
     model_config = ConfigDict(populate_by_name=True)
@@ -179,7 +185,7 @@ class WorkflowJobError(BaseModel):
     stack: str | None = None
 
 
-class WorkflowJob(BaseModel):
+class WorkflowJob(ResponseModel):
     """A job within a workflow.
 
     GET /workflows/{id} sends ``result``, ``error``, and ``metadata`` (job tags)
@@ -215,7 +221,7 @@ class WorkflowJob(BaseModel):
     parent_job_id: str | None = None
 
 
-class WorkflowJobStatus(BaseModel):
+class WorkflowJobStatus(ResponseModel):
     """Status summary of a job within a workflow.
 
     ``key`` is ``None``: ``GET /workflows/{id}`` does not return job keys. Map

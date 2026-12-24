@@ -605,9 +605,9 @@ def test_job_failure_and_retry(client: SpooledClient) -> None:
             {"worker_id": worker_id, "error": "Intentional test failure", "lease_id": lease_id},
         )
         job = client.jobs.get(job_id)
-        # Job should be pending again (retrying) or failed
+        # Waiting for its retry, or failed
         assert_true(
-            job.status in ("pending", "failed", "deadletter"),
+            job.status in ("pending", "scheduled", "failed", "deadletter"),
             f"status should be retry/failed, got {job.status}",
         )
 
@@ -1502,12 +1502,12 @@ def test_worker_integration(client: SpooledClient) -> None:
 
         def on_completed(data: Any) -> None:
             nonlocal jobs_completed
-            log(f"Job completed: {data.get('job_id', 'unknown')}")
+            log(f"Job completed: {data.job_id}")
             jobs_completed += 1
 
         def on_failed(data: Any) -> None:
             nonlocal jobs_failed
-            log(f"Job failed: {data.get('job_id', 'unknown')}")
+            log(f"Job failed: {data.job_id}")
             jobs_failed += 1
 
         worker.on("started", on_started)

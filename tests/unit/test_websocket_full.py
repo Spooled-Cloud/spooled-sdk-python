@@ -76,7 +76,7 @@ class TestWebSocketConnectionOptions:
         assert opts.ws_url == "wss://api.spooled.cloud"
         assert opts.token == "test-token"
         assert opts.auto_reconnect is True
-        assert opts.max_reconnect_attempts == 10
+        assert opts.max_reconnect_attempts is None
         assert opts.reconnect_delay == 1.0
         assert opts.max_reconnect_delay == 30.0
         assert opts.command_timeout == 10.0
@@ -207,19 +207,15 @@ class TestPingCommand:
 class TestWebSocketClientInit:
     """Tests for WebSocketClient initialization."""
 
-    def test_requires_websockets(self):
-        """Test client requires websockets package."""
-        from spooled.realtime import WebSocketClient, WebSocketConnectionOptions
+    def test_requires_websockets(self, monkeypatch):
+        """Test client names the extra when websockets is missing."""
+        from spooled.realtime import websocket as module
 
-        # This should work since websockets is installed
-        opts = WebSocketConnectionOptions(
-            ws_url="wss://api.spooled.cloud",
-            token="test-token",
-        )
-
-        # Just verify we can create the client
-        client = WebSocketClient(opts)
-        assert client.state.value == "disconnected"
+        monkeypatch.setattr(module, "HAS_WEBSOCKETS", False)
+        opts = module.WebSocketConnectionOptions(ws_url="wss://example.test", token="t")
+        for client in (module.WebSocketClient, module.AsyncWebSocketClient):
+            with pytest.raises(ImportError, match=r"spooled\[realtime\]"):
+                client(opts)
 
     def test_initial_state(self):
         """Test initial state is disconnected."""
@@ -526,30 +522,14 @@ class TestRealtimeExports:
 class TestReconnectLogic:
     """Tests for reconnection logic."""
 
-    def test_exponential_backoff_calculation(self):
-        """Test exponential backoff delay calculation."""
-        # Test the backoff formula: min(base_delay * 2^(attempt-1), max_delay)
-        base_delay = 1.0
-        max_delay = 30.0
+    def test_the_pause_doubles_up_to_the_limit(self):
+        """Test the pause the clients really use, with up to 25 % on top."""
+        from spooled.realtime._core import backoff
 
-        delays = []
-        for attempt in range(1, 6):
-            delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
-            delays.append(delay)
-
-        assert delays[0] == 1.0  # 1 * 2^0 = 1
-        assert delays[1] == 2.0  # 1 * 2^1 = 2
-        assert delays[2] == 4.0  # 1 * 2^2 = 4
-        assert delays[3] == 8.0  # 1 * 2^3 = 8
-        assert delays[4] == 16.0  # 1 * 2^4 = 16
-
-    def test_max_delay_cap(self):
-        """Test delay is capped at max_delay."""
-        base_delay = 1.0
-        max_delay = 10.0
-
-        delay = min(base_delay * (2**10), max_delay)
-        assert delay == max_delay
+        for failures, pause in [(1, 1), (2, 2), (3, 4), (5, 16), (6, 30), (1000, 30)]:
+            values = [backoff(failures, 1.0, 30.0) for _ in range(50)]
+            assert min(values) >= pause
+            assert max(values) <= pause * 1.25
 
 
 class TestMessageParsing:
@@ -612,28 +592,31 @@ def _wait_until(predicate, timeout: float = 3.0) -> None:
 class TestReconnectBudget:
     """A socket the server accepts and closes at once must not retry forever."""
 
-    def test_immediate_close_does_not_reset_the_budget(self) -> None:
+    def test_a_connection_that_stayed_up_restores_the_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         pytest.importorskip("websockets")
-        from spooled.realtime.websocket import (
-            STABLE_CONNECTION_SECONDS,
-            ConnectionState,
-            WebSocketClient,
-            WebSocketConnectionOptions,
-        )
+        from spooled.realtime.websocket import WebSocketClient, WebSocketConnectionOptions
 
+        connects = {"n": 0}
+
+        def fake_connect(_url: str, **_options: object) -> _ClosedSocket:
+            connects["n"] += 1
+            return _ClosedSocket()
+
+        monkeypatch.setattr("spooled.realtime.websocket.sync_ws.connect", fake_connect)
+        # Every connection counts as one that stayed up.
+        monkeypatch.setattr("spooled.realtime._core.STABLE_CONNECTION_SECONDS", 0.0)
         client = WebSocketClient(
-            WebSocketConnectionOptions(ws_url="ws://example.test", token="t", auto_reconnect=False)
+            WebSocketConnectionOptions(
+                ws_url="ws://example.test", token="t", max_reconnect_attempts=2, reconnect_delay=0.0
+            )
         )
-        client._reconnect_attempts = 5
-        client._connected_at = time.monotonic()
-        client._handle_disconnect()
-        assert client._reconnect_attempts == 5
-        assert client.state == ConnectionState.DISCONNECTED
-
-        client._reconnect_attempts = 5
-        client._connected_at = time.monotonic() - (STABLE_CONNECTION_SECONDS + 1)
-        client._handle_disconnect()
-        assert client._reconnect_attempts == 0
+        try:
+            client.connect()
+            _wait_until(lambda: connects["n"] > 5)
+        finally:
+            client.disconnect()
 
     def test_sync_client_stops_after_max_immediate_closes(
         self, monkeypatch: pytest.MonkeyPatch
@@ -647,7 +630,7 @@ class TestReconnectBudget:
 
         connects = {"n": 0}
 
-        def fake_connect(_url: str) -> _ClosedSocket:
+        def fake_connect(_url: str, **_options: object) -> _ClosedSocket:
             connects["n"] += 1
             return _ClosedSocket()
 
@@ -683,7 +666,7 @@ class TestReconnectBudget:
 
         connects = {"n": 0}
 
-        def fake_connect(_url: str) -> _ClosedSocket:
+        def fake_connect(_url: str, **_options: object) -> _ClosedSocket:
             connects["n"] += 1
             return _ClosedSocket()
 
@@ -729,7 +712,7 @@ class TestReconnectBudget:
 
         connects = {"n": 0}
 
-        async def fake_connect(_url: str) -> Closed:
+        async def fake_connect(_url: str, **_options: object) -> Closed:
             connects["n"] += 1
             return Closed()
 

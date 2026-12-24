@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import threading
-import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from enum import Enum
 from typing import Any
@@ -16,18 +14,24 @@ from urllib.parse import quote
 
 import httpx
 
-from spooled.errors import SpooledError, create_error_from_response
+from spooled.errors import SpooledError
+from spooled.realtime._core import (
+    AsyncToken,
+    SseDecoder,
+    Token,
+    backoff,
+    current_token,
+    current_token_async,
+    end_stream,
+    event_from_sse,
+    is_final,
+)
 from spooled.realtime.events import RealtimeEvent, RealtimeEventType
+from spooled.utils.http import _error_for
+from spooled.utils.path import id_segment
 
-# Optional sseclient import
-try:
-    import sseclient
-
-    HAS_SSE = True
-except ImportError:
-    HAS_SSE = False
-    sseclient = None  # type: ignore[assignment]
-
+# Deprecated, always true: server-sent events need no extra package.
+HAS_SSE = True
 
 # SSE streams are quiet between events, so httpx's default 5 s read timeout tore
 # down healthy connections (and dropped events published in the reconnect gap).
@@ -57,32 +61,25 @@ def closes_job_stream(event: RealtimeEvent) -> bool:
     )
 
 
-def stream_error(response: httpx.Response) -> SpooledError:
-    """Typed error for a non-2xx stream response (the body is not read yet).
+def is_stream(response: httpx.Response) -> bool:
+    """Whether the server opened the stream, instead of refusing it or showing a page."""
+    return response.is_success and "text/html" not in response.headers.get("Content-Type", "")
 
-    A 401/403/404 means the token or filter is wrong: the client must stop and
-    say so instead of treating the JSON error body as an empty event stream.
+
+def stream_error(response: httpx.Response) -> SpooledError:
+    """Typed error for an answer that is no stream (its body is not read yet).
+
+    A 401/403/404 of the API means the token or filter is wrong: the client must
+    stop and say so instead of treating the JSON error body as an empty stream.
     """
     response.read()
-    try:
-        body = response.json()
-    except Exception:
-        body = None
-    return create_error_from_response(
-        response.status_code, body, response.headers.get("X-Request-Id"), response.headers
-    )
+    return _error_for(response)
 
 
 async def stream_error_async(response: httpx.Response) -> SpooledError:
     """Async variant of :func:`stream_error`."""
     await response.aread()
-    try:
-        body = response.json()
-    except Exception:
-        body = None
-    return create_error_from_response(
-        response.status_code, body, response.headers.get("X-Request-Id"), response.headers
-    )
+    return _error_for(response)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -108,30 +105,25 @@ GenericEventHandler = Callable[[RealtimeEvent], None]
 StateChangeHandler = Callable[[SSEConnectionState], None]
 
 
-def _event_from_sse_payload(event_type: str, payload: Any) -> RealtimeEvent | None:
-    """Build a :class:`RealtimeEvent` from a parsed SSE ``data:`` payload.
+def _stream_url(base_url: str, queue: str | None, job_id: str | None) -> str:
+    """The SSE endpoint for a filter."""
+    if job_id:
+        return f"{base_url}/api/v1/events/jobs/{id_segment(job_id, 'job id')}"
+    # A queue subscription uses /events?queue=: /events/queues/{name} carries
+    # only queue.stats, so job events never arrived for a queue filter.
+    # Requires API 0.1.114+.
+    if queue:
+        return f"{base_url}/api/v1/events?queue={quote(queue, safe='')}"
+    return f"{base_url}/api/v1/events"
 
-    The backend serializes each event adjacently-tagged as
-    ``{"type": "<PascalCase>", "data": {...}}``. Unwrap that envelope so typed
-    handlers receive the inner fields verbatim, preferring the PascalCase type
-    carried in the payload over the (dotted) SSE ``event:`` name. Falls back to
-    the raw payload/event name when the frame is not enveloped.
-    """
-    server_type = event_type or "message"
-    event_data = payload
-    if isinstance(payload, dict) and "type" in payload and isinstance(payload.get("data"), dict):
-        server_type = payload["type"]
-        event_data = payload["data"]
 
-    server_timestamp = event_data.get("timestamp") if isinstance(event_data, dict) else None
-    return RealtimeEvent.from_server_event(server_type, event_data, timestamp=server_timestamp)
+# Longest pause between two attempts to reconnect.
+_MAX_RECONNECT_DELAY = 30.0
 
 
 class SSEClient:
     """
     Server-Sent Events client for real-time events.
-
-    Note: Requires the 'realtime' extra: pip install "spooled[realtime]"
 
     Example:
         >>> # SSE for all events
@@ -151,31 +143,33 @@ class SSEClient:
     def __init__(
         self,
         base_url: str,
-        token: str,
+        token: Token,
         *,
         queue: str | None = None,
         job_id: str | None = None,
         auto_reconnect: bool = True,
-        max_reconnect_attempts: int = 10,
+        max_reconnect_attempts: int | None = None,
         reconnect_delay: float = 1.0,
+        retry_first_connect: bool = False,
     ) -> None:
         """
         Initialize SSE client.
 
         Args:
             base_url: Base API URL
-            token: JWT token for authentication
+            token: Token for authentication, or a function that returns one. It is
+                called before every connection attempt, so that a reconnect does
+                not come with an expired JWT
             queue: Optional queue name to filter events
             job_id: Optional job ID to filter events
             auto_reconnect: Whether to auto-reconnect on disconnect
-            max_reconnect_attempts: Maximum reconnection attempts
-            reconnect_delay: Base delay between reconnection attempts
+            max_reconnect_attempts: Failed attempts in a row after which the client
+                gives up. By default it goes on until ``close()``
+            reconnect_delay: Pause before the first reconnection attempt; it doubles
+                with every failure, up to 30 seconds
+            retry_first_connect: Let ``events()`` go on trying when the first attempt
+                fails. Otherwise it raises then; only an open stream is reconnected
         """
-        if not HAS_SSE:
-            raise ImportError(
-                'sseclient-py package required. Install with: pip install "spooled[realtime]"'
-            )
-
         self._base_url = base_url
         self._token = token
         self._queue = queue
@@ -183,17 +177,20 @@ class SSEClient:
         self._auto_reconnect = auto_reconnect
         self._max_reconnect_attempts = max_reconnect_attempts
         self._reconnect_delay = reconnect_delay
+        self._retry_first_connect = retry_first_connect
 
         self._client: httpx.Client | None = None
         self._response: httpx.Response | None = None
-        self._sse_client: Any = None
-        self._closed = False
-        # Set when the server ended a job stream on purpose (terminal status).
-        self._finished = False
+        # Set by close(). Every connect() starts with a new one, so that nothing
+        # of an old session can go on in a new one.
+        self._closed = threading.Event()
+        # The session (its ``_closed``) that has been connected at least once.
+        self._opened: threading.Event | None = None
+        # A thread waits for data in events().
+        self._reading = False
 
         # State management
         self._state = SSEConnectionState.DISCONNECTED
-        self._reconnect_attempts = 0
 
         # Event handlers (matching Node.js API)
         self._event_handlers: dict[RealtimeEventType, list[EventHandler]] = {}
@@ -343,84 +340,70 @@ class SSEClient:
 
     def _build_url(self) -> str:
         """Build SSE endpoint URL."""
-        if self._job_id:
-            return f"{self._base_url}/api/v1/events/jobs/{self._job_id}"
-        # A queue subscription uses /events?queue=: /events/queues/{name} carries
-        # only queue.stats, so job events never arrived for a queue filter.
-        # Requires API 0.1.114+.
-        if self._queue:
-            return f"{self._base_url}/api/v1/events?queue={quote(self._queue, safe='')}"
-        return f"{self._base_url}/api/v1/events"
+        return _stream_url(self._base_url, self._queue, self._job_id)
 
     def connect(self) -> None:
-        """Connect to SSE stream.
+        """Connect to SSE stream; raises when that fails.
+
+        :meth:`events` reconnects after a drop.
 
         Raises:
             AuthenticationError / AuthorizationError / NotFoundError: the server
                 rejected the token or the subscription (non-2xx response).
         """
-        if self._state == SSEConnectionState.CONNECTED:
+        if self._response is not None:
             return
-
-        # An explicit connect() starts with a fresh retry budget; automatic
-        # reconnects go through _open() and keep counting.
-        self._reconnect_attempts = 0
-        self._finished = False
-        self._open()
-
-    def _open(self) -> None:
-        """Open the stream once; a non-2xx response raises a typed error."""
+        if self._closed.is_set():
+            self._closed = threading.Event()
         self._set_state(SSEConnectionState.CONNECTING)
-
-        url = self._build_url()
-
         try:
-            self._client = httpx.Client(timeout=SSE_TIMEOUT)
+            self._open(self._closed)
+        except BaseException:
+            self._set_state(SSEConnectionState.DISCONNECTED)
+            raise
+
+    def _open(self, closed: threading.Event) -> None:
+        """Open the stream once; a non-2xx response raises a typed error."""
+        client = httpx.Client(timeout=SSE_TIMEOUT)
+        try:
             # send(stream=True) keeps the response open until close(). Entering
             # client.stream(...) by hand dropped its context manager, which the
             # garbage collector then exited — closing the stream before any
             # event was read ("the stream has been closed").
-            self._response = self._client.send(
-                self._client.build_request(
+            response = client.send(
+                client.build_request(
                     "GET",
-                    url,
+                    self._build_url(),
                     headers={
-                        "Authorization": f"Bearer {self._token}",
+                        "Authorization": f"Bearer {current_token(self._token)}",
                         "Accept": "text/event-stream",
                     },
                 ),
                 stream=True,
             )
-
             # A 401/403/429 answers with a JSON error body. Parsed as a stream it
             # yields zero events and ends "cleanly", so a revoked token looked like
             # a healthy connection that kept reconnecting forever.
-            if not self._response.is_success:
-                raise stream_error(self._response)
-
-            # sseclient needs raw byte chunks: it finds event boundaries by the
-            # blank line between events. iter_lines() yields str lines with the
-            # newlines stripped, so the first line raised TypeError and the
-            # stream never produced an event.
-            self._sse_client = sseclient.SSEClient(self._response.iter_bytes())  # type: ignore[arg-type]
-            self._set_state(SSEConnectionState.CONNECTED)
-            self._closed = False
-        except Exception:
-            self._teardown()
-            self._set_state(SSEConnectionState.DISCONNECTED)
+            if not is_stream(response):
+                raise stream_error(response)
+            if closed.is_set():
+                raise ConnectionAbortedError("close() was called while connecting")
+        except BaseException:
+            client.close()
             raise
+        self._client, self._response = client, response
+        self._set_state(SSEConnectionState.CONNECTED)
 
-    def _teardown(self) -> None:
-        """Close the response and client of the current connection, if any."""
-        if self._response is not None:
+    def _teardown(self, response: httpx.Response | None) -> None:
+        """Drop ``response`` if it is still the current connection."""
+        if response is None or self._response is not response:
+            return
+        client, self._client, self._response = self._client, None, None
+        with contextlib.suppress(Exception):
+            response.close()
+        if client is not None:
             with contextlib.suppress(Exception):
-                self._response.close()
-            self._response = None
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                self._client.close()
-            self._client = None
-        self._sse_client = None
+                client.close()
 
     def reconnect(
         self,
@@ -449,116 +432,107 @@ class SSEClient:
         """
         Generator that yields events from the SSE stream.
 
-        When ``auto_reconnect`` is enabled (the default), a dropped or
-        server-closed stream is transparently re-established with exponential
-        backoff, up to ``max_reconnect_attempts`` consecutive failures. The
-        counter restarts once an event arrives. A job stream (``job_id``) ends
-        after the job's terminal status, as the server closes it there.
+        It connects first when that has not happened, and raises when that fails.
+        From then on, with ``auto_reconnect`` (the default), it goes on over every
+        drop, and when the server closes the stream (it does so every 30 minutes),
+        until :meth:`close`. With ``retry_first_connect`` it goes on trying after a
+        failed first attempt, too. A job stream (``job_id``) ends after the job's
+        terminal status, as the server closes it there.
 
-        Raises:
-            AuthenticationError / AuthorizationError / NotFoundError: the server
-                rejected the token or subscription; retrying cannot help, so the
-                generator stops instead of reconnecting.
+        Raises the reason when the API rejects the token or the subscription
+        (401, 403, 404), or when ``max_reconnect_attempts`` attempts in a row
+        have failed.
 
         Example:
             >>> for event in sse.events():
             ...     print(event)
         """
-        if not self._sse_client:
-            self.connect()
+        if self._closed.is_set() and self._response is None:
+            self._closed = threading.Event()
+        closed = self._closed
+        limit = self._max_reconnect_attempts if self._auto_reconnect else 0
+        failures = 0
 
-        while not self._closed:
-            try:
-                for event in self._sse_client.events():
-                    if self._closed:
-                        return
+        while not closed.is_set():
+            error: Exception | None = None
+            response = self._response
+            if response is None:
+                try:
+                    self._open(closed)
+                    continue
+                except Exception as e:
+                    error = e
+            else:
+                self._opened = closed
+                decoder = SseDecoder()
+                try:
+                    for chunk in self._chunks(response):
+                        for name, data in decoder.feed(chunk):
+                            event = event_from_sse(name, data)
+                            if event is None:
+                                continue
+                            # A delivered event proves that the stream is healthy
+                            # (a "connected" response alone proves nothing).
+                            if event.type != "error":
+                                failures = 0
+                            self._emit_event(event)
+                            yield event
+                            if closed.is_set():
+                                return
+                            if self._job_id and closes_job_stream(event):
+                                self.close()
+                                return
+                except Exception as e:
+                    error = e
+                self._teardown(response)
 
-                    if event.data:
-                        parsed = self._parse_event(event.event, event.data)
-                        if parsed:
-                            # A delivered event proves the stream is healthy; only
-                            # now is the retry budget restored (a "connected"
-                            # response alone proves nothing).
-                            self._reconnect_attempts = 0
-                            if self._job_id and closes_job_stream(parsed):
-                                self._finished = True
-                            self._emit_event(parsed)
-                            yield parsed
-                # Stream ended without error (server closed the connection).
-                if self._finished:
-                    self.close()
-                    return
-                if self._closed or not self._reconnect():
-                    return
-            except Exception as exc:
-                if self._closed:
-                    return
-                if isinstance(exc, SpooledError) and not exc.is_retryable():
-                    raise
-                if not self._reconnect():
-                    raise
+            if closed.is_set():
+                return
+            failures += 1
+            may_go_on = self._opened is closed or self._retry_first_connect
+            if (
+                not may_go_on
+                or (limit is not None and failures > limit)
+                or (error is not None and is_final(error))
+            ):
+                self._set_state(SSEConnectionState.DISCONNECTED)
+                if error is None:
+                    return  # an orderly end, and no attempt is left
+                raise error
 
-    def _reconnect(self) -> bool:
-        """Attempt to re-establish a dropped stream with backoff.
-
-        Returns True once reconnected, False when reconnection is disabled or
-        the attempt budget is exhausted. A non-retryable rejection (401, 403,
-        404...) is raised at once: retrying would only repeat it.
-        """
-        last_error: Exception | None = None
-        while (
-            self._auto_reconnect
-            and not self._closed
-            and self._reconnect_attempts < self._max_reconnect_attempts
-        ):
-            self._reconnect_attempts += 1
-            delay = self._reconnect_delay * (2 ** (self._reconnect_attempts - 1))
             self._set_state(SSEConnectionState.RECONNECTING)
-            time.sleep(delay)
-            if self._closed:
-                return False
+            pause = backoff(failures, self._reconnect_delay, _MAX_RECONNECT_DELAY)
+            closed.wait(pause)
+
+    def _chunks(self, response: httpx.Response) -> Generator[bytes, None, None]:
+        chunks = response.iter_bytes()
+        while True:
+            self._reading = True
             try:
-                self._reopen()
-                return True
-            except SpooledError as exc:
-                if not exc.is_retryable():
-                    raise
-                last_error = exc
-            except Exception as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
-        return False
-
-    def _reopen(self) -> None:
-        """Tear down the dead connection and open a fresh one (keeps filters)."""
-        self._teardown()
-        # Reset state so _open() starts from a clean slate.
-        self._state = SSEConnectionState.DISCONNECTED
-        self._open()
-
-    def _parse_event(self, event_type: str, data: str) -> RealtimeEvent | None:
-        """Parse SSE event to RealtimeEvent.
-
-        The backend serializes each event adjacently-tagged as
-        ``{"type": "<PascalCase>", "data": {...}}`` in the SSE ``data:`` field,
-        so unwrap that envelope and deliver the inner fields verbatim rather
-        than the wrapper.
-        """
-        try:
-            payload = json.loads(data)
-        except json.JSONDecodeError:
-            return None
-        return _event_from_sse_payload(event_type, payload)
+                chunk = next(chunks, None)
+            finally:
+                self._reading = False
+            if chunk is None:
+                return
+            yield chunk
 
     def close(self) -> None:
-        """Close the SSE connection."""
-        self._closed = True
-        self._teardown()
+        """Close the SSE connection; :meth:`events` ends, in whatever thread it runs."""
+        self._closed.set()
         self._set_state(SSEConnectionState.DISCONNECTED)
+        response = self._response
+        if response is not None and self._reading:
+            end_stream(response)  # wakes the reader, which then closes the rest
+        else:
+            self._teardown(response)
 
     def __enter__(self) -> SSEClient:
-        self.connect()
+        try:
+            self.connect()
+        except Exception as e:
+            if not self._retry_first_connect or is_final(e):
+                raise
+            # events() goes on trying.
         return self
 
     def __exit__(self, *args: Any) -> None:
@@ -569,8 +543,6 @@ class AsyncSSEClient:
     """
     Async Server-Sent Events client for real-time events.
 
-    Note: Requires the 'realtime' extra: pip install "spooled[realtime]"
-
     Example:
         >>> async with AsyncSSEClient(base_url="...", token="...") as sse:
         ...     async for event in sse.events():
@@ -580,25 +552,33 @@ class AsyncSSEClient:
     def __init__(
         self,
         base_url: str,
-        token: str,
+        token: AsyncToken,
         *,
         queue: str | None = None,
         job_id: str | None = None,
         auto_reconnect: bool = True,
-        max_reconnect_attempts: int = 10,
+        max_reconnect_attempts: int | None = None,
         reconnect_delay: float = 1.0,
+        retry_first_connect: bool = False,
     ) -> None:
         """
         Initialize async SSE client.
 
         Args:
             base_url: Base API URL
-            token: JWT token for authentication
+            token: Token for authentication, or a function (also ``async def``) that
+                returns one, such as ``client.get_jwt_token``. It is
+                called before every connection attempt, so that a reconnect does
+                not come with an expired JWT
             queue: Optional queue name to filter events
             job_id: Optional job ID to filter events
             auto_reconnect: Whether to auto-reconnect on disconnect
-            max_reconnect_attempts: Maximum reconnection attempts
-            reconnect_delay: Base delay between reconnection attempts
+            max_reconnect_attempts: Failed attempts in a row after which the client
+                gives up. By default it goes on until ``close()``
+            reconnect_delay: Pause before the first reconnection attempt; it doubles
+                with every failure, up to 30 seconds
+            retry_first_connect: Let ``events()`` go on trying when the first attempt
+                fails. Otherwise it raises then; only an open stream is reconnected
         """
         self._base_url = base_url
         self._token = token
@@ -607,16 +587,18 @@ class AsyncSSEClient:
         self._auto_reconnect = auto_reconnect
         self._max_reconnect_attempts = max_reconnect_attempts
         self._reconnect_delay = reconnect_delay
+        self._retry_first_connect = retry_first_connect
 
         self._client: httpx.AsyncClient | None = None
         self._response: httpx.Response | None = None
-        self._closed = False
-        # Set when the server ended a job stream on purpose (terminal status).
-        self._finished = False
+        # Set by close(). Every connect() starts with a new one, so that nothing
+        # of an old session can go on in a new one.
+        self._closed = asyncio.Event()
+        # The session (its ``_closed``) that has been connected at least once.
+        self._opened: asyncio.Event | None = None
 
         # State management
         self._state = SSEConnectionState.DISCONNECTED
-        self._reconnect_attempts = 0
 
         # Event handlers (matching Node.js API)
         self._event_handlers: dict[RealtimeEventType, list[EventHandler]] = {}
@@ -642,7 +624,8 @@ class AsyncSSEClient:
         handler: EventHandler | None = None,
     ) -> Callable[..., Any]:
         """
-        Add an event listener for a specific event type.
+        Add an event listener for a specific event type. It runs while :meth:`events`
+        is iterated, which is what reads from the connection.
 
         Can be used as a decorator or called directly.
 
@@ -683,7 +666,7 @@ class AsyncSSEClient:
 
     def on_event(self, handler: GenericEventHandler) -> Callable[[], None]:
         """
-        Add a listener for all events.
+        Add a listener for all events. It runs while :meth:`events` is iterated.
 
         Returns:
             Unsubscribe function
@@ -741,70 +724,70 @@ class AsyncSSEClient:
 
     def _build_url(self) -> str:
         """Build SSE endpoint URL."""
-        if self._job_id:
-            return f"{self._base_url}/api/v1/events/jobs/{self._job_id}"
-        # A queue subscription uses /events?queue=: /events/queues/{name} carries
-        # only queue.stats, so job events never arrived for a queue filter.
-        # Requires API 0.1.114+.
-        if self._queue:
-            return f"{self._base_url}/api/v1/events?queue={quote(self._queue, safe='')}"
-        return f"{self._base_url}/api/v1/events"
+        return _stream_url(self._base_url, self._queue, self._job_id)
 
     async def connect(self) -> None:
-        """Connect to SSE stream.
+        """Connect to SSE stream; raises when that fails.
+
+        :meth:`events` reconnects after a drop.
 
         Raises:
             AuthenticationError / AuthorizationError / NotFoundError: the server
                 rejected the token or the subscription (non-2xx response).
         """
-        if self._state == SSEConnectionState.CONNECTED:
+        if self._response is not None:
             return
-
-        # An explicit connect() starts with a fresh retry budget; automatic
-        # reconnects go through _open() and keep counting.
-        self._reconnect_attempts = 0
-        self._finished = False
-        await self._open()
-
-    async def _open(self) -> None:
-        """Open the stream once; a non-2xx response raises a typed error."""
+        if self._closed.is_set():
+            self._closed = asyncio.Event()
         self._set_state(SSEConnectionState.CONNECTING)
-        url = self._build_url()
-
         try:
-            self._client = httpx.AsyncClient(timeout=SSE_TIMEOUT)
-            # See SSEClient._open: keep the response open until close().
-            self._response = await self._client.send(
-                self._client.build_request(
+            await self._open(self._closed)
+        except BaseException:
+            self._set_state(SSEConnectionState.DISCONNECTED)
+            raise
+
+    async def _open(self, closed: asyncio.Event) -> None:
+        """Open the stream once; a non-2xx response raises a typed error."""
+        client = httpx.AsyncClient(timeout=SSE_TIMEOUT)
+        try:
+            # send(stream=True) keeps the response open until close(). Entering
+            # client.stream(...) by hand dropped its context manager, which the
+            # garbage collector then exited — closing the stream before any
+            # event was read ("the stream has been closed").
+            response = await client.send(
+                client.build_request(
                     "GET",
-                    url,
+                    self._build_url(),
                     headers={
-                        "Authorization": f"Bearer {self._token}",
+                        "Authorization": f"Bearer {await current_token_async(self._token)}",
                         "Accept": "text/event-stream",
                     },
                 ),
                 stream=True,
             )
-            # See SSEClient._open: a JSON error body is not an empty event stream.
-            if not self._response.is_success:
-                raise await stream_error_async(self._response)
-            self._set_state(SSEConnectionState.CONNECTED)
-            self._closed = False
-        except Exception:
-            await self._teardown()
-            self._set_state(SSEConnectionState.DISCONNECTED)
+            # A 401/403/429 answers with a JSON error body. Parsed as a stream it
+            # yields zero events and ends "cleanly", so a revoked token looked like
+            # a healthy connection that kept reconnecting forever.
+            if not is_stream(response):
+                raise await stream_error_async(response)
+            if closed.is_set():
+                raise ConnectionAbortedError("close() was called while connecting")
+        except BaseException:
+            await client.aclose()
             raise
+        self._client, self._response = client, response
+        self._set_state(SSEConnectionState.CONNECTED)
 
-    async def _teardown(self) -> None:
-        """Close the response and client of the current connection, if any."""
-        if self._response is not None:
+    async def _teardown(self, response: httpx.Response | None) -> None:
+        """Drop ``response`` if it is still the current connection."""
+        if response is None or self._response is not response:
+            return
+        client, self._client, self._response = self._client, None, None
+        with contextlib.suppress(Exception):
+            await response.aclose()
+        if client is not None:
             with contextlib.suppress(Exception):
-                await self._response.aclose()
-            self._response = None
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.aclose()
-            self._client = None
+                await client.aclose()
 
     async def reconnect(
         self,
@@ -821,6 +804,7 @@ class AsyncSSEClient:
         """
         await self.close()
 
+        # Update filter if provided
         if queue is not None:
             self._queue = queue
         if job_id is not None:
@@ -832,119 +816,92 @@ class AsyncSSEClient:
         """
         Async generator that yields events from the SSE stream.
 
-        When ``auto_reconnect`` is enabled (the default), a dropped or
-        server-closed stream is transparently re-established with exponential
-        backoff, up to ``max_reconnect_attempts`` consecutive failures. The
-        counter restarts once an event arrives. A job stream (``job_id``) ends
-        after the job's terminal status, as the server closes it there.
+        It connects first when that has not happened, and raises when that fails.
+        From then on, with ``auto_reconnect`` (the default), it goes on over every
+        drop, and when the server closes the stream (it does so every 30 minutes),
+        until :meth:`close`. With ``retry_first_connect`` it goes on trying after a
+        failed first attempt, too. A job stream (``job_id``) ends after the job's
+        terminal status, as the server closes it there.
 
-        Raises:
-            AuthenticationError / AuthorizationError / NotFoundError: the server
-                rejected the token or subscription; retrying cannot help, so the
-                generator stops instead of reconnecting.
+        Raises the reason when the API rejects the token or the subscription
+        (401, 403, 404), or when ``max_reconnect_attempts`` attempts in a row
+        have failed.
 
         Example:
             >>> async for event in sse.events():
             ...     print(event)
         """
-        if not self._response:
-            await self.connect()
+        if self._closed.is_set() and self._response is None:
+            self._closed = asyncio.Event()
+        closed = self._closed
+        limit = self._max_reconnect_attempts if self._auto_reconnect else 0
+        failures = 0
 
-        while not self._closed:
-            try:
-                current_event = ""
-                current_data = ""
+        while not closed.is_set():
+            error: Exception | None = None
+            response = self._response
+            if response is None:
+                try:
+                    await self._open(closed)
+                    continue
+                except Exception as e:
+                    error = e
+            else:
+                self._opened = closed
+                decoder = SseDecoder()
+                try:
+                    async for chunk in response.aiter_bytes():
+                        for name, data in decoder.feed(chunk):
+                            event = event_from_sse(name, data)
+                            if event is None:
+                                continue
+                            # A delivered event proves that the stream is healthy
+                            # (a "connected" response alone proves nothing).
+                            if event.type != "error":
+                                failures = 0
+                            self._emit_event(event)
+                            yield event
+                            if closed.is_set():
+                                return
+                            if self._job_id and closes_job_stream(event):
+                                await self.close()
+                                return
+                except Exception as e:
+                    error = e
+                await self._teardown(response)
 
-                assert self._response is not None
-                async for line in self._response.aiter_lines():
-                    if self._closed:
-                        return
+            if closed.is_set():
+                return
+            failures += 1
+            may_go_on = self._opened is closed or self._retry_first_connect
+            if (
+                not may_go_on
+                or (limit is not None and failures > limit)
+                or (error is not None and is_final(error))
+            ):
+                self._set_state(SSEConnectionState.DISCONNECTED)
+                if error is None:
+                    return  # an orderly end, and no attempt is left
+                raise error
 
-                    if line.startswith("event:"):
-                        current_event = line[6:].strip()
-                    elif line.startswith("data:"):
-                        current_data = line[5:].strip()
-                    elif line == "" and current_data:
-                        parsed = self._parse_event(current_event, current_data)
-                        if parsed:
-                            # A delivered event proves the stream is healthy; only
-                            # now is the retry budget restored.
-                            self._reconnect_attempts = 0
-                            if self._job_id and closes_job_stream(parsed):
-                                self._finished = True
-                            self._emit_event(parsed)
-                            yield parsed
-                        current_event = ""
-                        current_data = ""
-                # Stream ended without error (server closed the connection).
-                if self._finished:
-                    await self.close()
-                    return
-                if self._closed or not await self._reconnect():
-                    return
-            except Exception as exc:
-                if self._closed:
-                    return
-                if isinstance(exc, SpooledError) and not exc.is_retryable():
-                    raise
-                if not await self._reconnect():
-                    raise
-
-    async def _reconnect(self) -> bool:
-        """Attempt to re-establish a dropped stream with backoff.
-
-        Returns True once reconnected, False when reconnection is disabled or
-        the attempt budget is exhausted. A non-retryable rejection (401, 403,
-        404...) is raised at once: retrying would only repeat it.
-        """
-        last_error: Exception | None = None
-        while (
-            self._auto_reconnect
-            and not self._closed
-            and self._reconnect_attempts < self._max_reconnect_attempts
-        ):
-            self._reconnect_attempts += 1
-            delay = self._reconnect_delay * (2 ** (self._reconnect_attempts - 1))
             self._set_state(SSEConnectionState.RECONNECTING)
-            await asyncio.sleep(delay)
-            if self._closed:
-                return False
-            try:
-                await self._reopen()
-                return True
-            except SpooledError as exc:
-                if not exc.is_retryable():
-                    raise
-                last_error = exc
-            except Exception as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
-        return False
-
-    async def _reopen(self) -> None:
-        """Tear down the dead connection and open a fresh one (keeps filters)."""
-        await self._teardown()
-        # Reset state so _open() starts from a clean slate.
-        self._state = SSEConnectionState.DISCONNECTED
-        await self._open()
-
-    def _parse_event(self, event_type: str, data: str) -> RealtimeEvent | None:
-        """Parse SSE event to RealtimeEvent (unwraps the adjacently-tagged envelope)."""
-        try:
-            payload = json.loads(data)
-        except json.JSONDecodeError:
-            return None
-        return _event_from_sse_payload(event_type, payload)
+            pause = backoff(failures, self._reconnect_delay, _MAX_RECONNECT_DELAY)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(closed.wait(), pause)
 
     async def close(self) -> None:
-        """Close the SSE connection."""
-        self._closed = True
-        await self._teardown()
+        """Close the SSE connection; :meth:`events` ends."""
+        self._closed.set()
         self._set_state(SSEConnectionState.DISCONNECTED)
+        await self._teardown(self._response)
 
     async def __aenter__(self) -> AsyncSSEClient:
-        await self.connect()
+        try:
+            await self.connect()
+        except Exception as e:
+            if not self._retry_first_connect or is_final(e):
+                raise
+            # events() goes on trying.
         return self
 
     async def __aexit__(self, *args: Any) -> None:

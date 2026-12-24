@@ -157,10 +157,12 @@ class TestFailRequest:
         with pytest.raises(PydanticValidationError):
             FailRequest(job_id="j", worker_id="w", error="", lease_id="l")
 
-    def test_error_max_length(self) -> None:
-        """Test error maximum length."""
-        with pytest.raises(PydanticValidationError):
-            FailRequest(job_id="j", worker_id="w", error="x" * 2049, lease_id="l")
+    def test_long_error_is_cut_to_what_the_server_stores(self) -> None:
+        """Test a long failure text is cut, not refused."""
+        request = FailRequest(
+            job_id="job-1", worker_id="worker-1", lease_id="lease-1", error="x" * 5000
+        )
+        assert len(request.error) == 4096
 
 
 class TestRegisterWorkerRequest:
@@ -202,8 +204,10 @@ class TestWorkerHeartbeatRequest:
 class TestSpooledGrpcClientImport:
     """Tests for SpooledGrpcClient import check."""
 
-    def test_import_without_grpc_raises(self) -> None:
-        """Test import fails without grpc installed."""
-        # This test verifies the import guard exists
-        # In a real test environment with grpc, this would pass
-        pass
+    def test_import_without_grpc_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Test the client names the extra when grpcio is missing."""
+        from spooled.grpc import client as module
+
+        monkeypatch.setattr(module, "HAS_GRPC", False)
+        with pytest.raises(ImportError, match=r"spooled\[grpc\]"):
+            module.SpooledGrpcClient(address="localhost:1", api_key="sp_test_x")

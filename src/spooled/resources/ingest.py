@@ -9,6 +9,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from spooled.resources.base import AsyncBaseResource, BaseResource
+from spooled.types.common import ResponseModel
+from spooled.utils.path import id_segment
 
 
 class CustomWebhookParams(BaseModel):
@@ -23,7 +25,7 @@ class CustomWebhookParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class CustomWebhookResponse(BaseModel):
+class CustomWebhookResponse(ResponseModel):
     """POST /webhooks/{org_id}/custom — OpenAPI WebhookResponse."""
 
     job_id: str | None = None
@@ -60,7 +62,7 @@ class IngestResource(BaseResource):
             headers["X-Webhook-Token"] = webhook_token
 
         data = self._http.post(
-            f"/webhooks/{org_id}/custom",
+            f"/webhooks/{id_segment(org_id, 'organization id')}/custom",
             params.model_dump(exclude_none=True),
             headers=headers if headers else None,
         )
@@ -89,7 +91,7 @@ class AsyncIngestResource(AsyncBaseResource):
             headers["X-Webhook-Token"] = webhook_token
 
         data = await self._http.post(
-            f"/webhooks/{org_id}/custom",
+            f"/webhooks/{id_segment(org_id, 'organization id')}/custom",
             params.model_dump(exclude_none=True),
             headers=headers if headers else None,
         )

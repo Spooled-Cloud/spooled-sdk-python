@@ -21,6 +21,7 @@ from spooled.types.organizations import (
     UsageInfo,
     WebhookTokenResponse,
 )
+from spooled.utils.path import id_segment
 
 _CLEAR_WEBHOOK_TOKEN_UNSUPPORTED = (
     "Clearing the webhook token is not supported by the Spooled API: the server always "
@@ -48,7 +49,7 @@ class OrganizationsResource(BaseResource):
 
     def get(self, org_id: str) -> Organization:
         """Get an organization by ID."""
-        data = self._http.get(f"/organizations/{org_id}")
+        data = self._http.get(f"/organizations/{id_segment(org_id, 'organization id')}")
         return Organization.model_validate(data)
 
     def update(
@@ -57,12 +58,15 @@ class OrganizationsResource(BaseResource):
         """Update an organization."""
         if isinstance(params, dict):
             params = UpdateOrganizationParams.model_validate(params)
-        data = self._http.put(f"/organizations/{org_id}", params.model_dump(exclude_none=True))
+        data = self._http.put(
+            f"/organizations/{id_segment(org_id, 'organization id')}",
+            params.model_dump(exclude_none=True),
+        )
         return Organization.model_validate(data)
 
     def delete(self, org_id: str) -> None:
         """Delete an organization."""
-        self._http.delete(f"/organizations/{org_id}")
+        self._http.delete(f"/organizations/{id_segment(org_id, 'organization id')}")
 
     def get_usage(self) -> UsageInfo:
         """Get usage and limits for current organization."""
@@ -71,7 +75,7 @@ class OrganizationsResource(BaseResource):
 
     def get_members(self, org_id: str) -> builtins.list[OrganizationMember]:
         """Get organization members."""
-        data = self._http.get(f"/organizations/{org_id}/members")
+        data = self._http.get(f"/organizations/{id_segment(org_id, 'organization id')}/members")
         return [OrganizationMember.model_validate(item) for item in data]
 
     def check_slug(self, slug: str) -> CheckSlugResponse:
@@ -125,7 +129,7 @@ class AsyncOrganizationsResource(AsyncBaseResource):
 
     async def get(self, org_id: str) -> Organization:
         """Get an organization by ID."""
-        data = await self._http.get(f"/organizations/{org_id}")
+        data = await self._http.get(f"/organizations/{id_segment(org_id, 'organization id')}")
         return Organization.model_validate(data)
 
     async def update(
@@ -135,13 +139,14 @@ class AsyncOrganizationsResource(AsyncBaseResource):
         if isinstance(params, dict):
             params = UpdateOrganizationParams.model_validate(params)
         data = await self._http.put(
-            f"/organizations/{org_id}", params.model_dump(exclude_none=True)
+            f"/organizations/{id_segment(org_id, 'organization id')}",
+            params.model_dump(exclude_none=True),
         )
         return Organization.model_validate(data)
 
     async def delete(self, org_id: str) -> None:
         """Delete an organization."""
-        await self._http.delete(f"/organizations/{org_id}")
+        await self._http.delete(f"/organizations/{id_segment(org_id, 'organization id')}")
 
     async def get_usage(self) -> UsageInfo:
         """Get usage and limits for current organization."""
@@ -150,7 +155,9 @@ class AsyncOrganizationsResource(AsyncBaseResource):
 
     async def get_members(self, org_id: str) -> builtins.list[OrganizationMember]:
         """Get organization members."""
-        data = await self._http.get(f"/organizations/{org_id}/members")
+        data = await self._http.get(
+            f"/organizations/{id_segment(org_id, 'organization id')}/members"
+        )
         return [OrganizationMember.model_validate(item) for item in data]
 
     async def check_slug(self, slug: str) -> CheckSlugResponse:

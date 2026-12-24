@@ -4,17 +4,62 @@ Common types shared across the SDK.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
-from typing import Any, Generic, TypeVar
+from typing import Annotated, Any, Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 # JSON types
 JsonValue = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 JsonObject = dict[str, Any]
 
 T = TypeVar("T")
+
+
+class ResponseModel(BaseModel):
+    """Base of everything the API sends.
+
+    An answer that does not fit its model raises pydantic's ``ValidationError``.
+    That must not print the answer: it can hold a new API key or a token.
+    """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+
+def require_time_zone(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(
+            "the time has no time zone, so the instant it means is unknown. Use an aware "
+            "datetime, such as datetime.now(timezone.utc) + timedelta(hours=1) or "
+            "local_time.astimezone()"
+        )
+    return value
+
+
+# An instant to store. The API refuses a time without an offset. Reading one as
+# UTC, or as the local time of this machine, would be a guess that runs a job
+# hours too early or too late.
+AwareDatetime = Annotated[datetime, AfterValidator(require_time_zone)]
+
+
+def without_ignored(
+    params: BaseModel, payload: dict[str, Any], names: Iterable[str], instead: str
+) -> dict[str, Any]:
+    """Drop fields of ``payload`` that the API does not apply, and say so.
+
+    The API took them without a word, so the caller believed they were set.
+    """
+    for name in names:
+        if payload.pop(name, None) is not None:
+            warnings.warn(
+                f"{type(params).__name__}.{name} is not sent: the API does not apply it here. "
+                f"{instead}",
+                UserWarning,
+                stacklevel=4,
+            )
+    return payload
 
 
 class PaginationParams(BaseModel):
@@ -40,10 +85,15 @@ class Page(list[T], Generic[T]):
     """
 
     has_more: bool | None
+    #: Number of all matches, where the API counts them; otherwise ``None``.
+    total: int | None
 
-    def __init__(self, items: Iterable[T] = (), has_more: bool | None = None) -> None:
+    def __init__(
+        self, items: Iterable[T] = (), has_more: bool | None = None, total: int | None = None
+    ) -> None:
         super().__init__(items)
         self.has_more = has_more
+        self.total = total
 
 
 def _header(headers: Mapping[str, str] | None, name: str) -> str | None:

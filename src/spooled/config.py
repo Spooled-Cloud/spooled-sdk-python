@@ -46,15 +46,19 @@ class SpooledClientConfig(BaseModel):
     """Configuration for SpooledClient."""
 
     # Authentication (at least one required)
-    api_key: str | None = Field(default=None, min_length=10)
-    access_token: str | None = Field(default=None)
-    refresh_token: str | None = Field(default=None)
-    admin_key: str | None = Field(default=None)
+    api_key: str | None = Field(default=None, min_length=10, repr=False)
+    access_token: str | None = Field(default=None, repr=False)
+    refresh_token: str | None = Field(default=None, repr=False)
+    admin_key: str | None = Field(default=None, repr=False)
 
     # URLs
     base_url: str = Field(default=DEFAULT_BASE_URL)
     ws_url: str | None = Field(default=None)
     grpc_address: str = Field(default=DEFAULT_GRPC_ADDRESS)
+    # None: TLS unless the host is this machine.
+    grpc_use_tls: bool | None = Field(default=None)
+    # PEM. None: the certificate authorities that gRPC trusts.
+    grpc_root_certificates: bytes | None = Field(default=None, repr=False)
 
     # Timeouts
     timeout: float = Field(default=DEFAULT_TIMEOUT, gt=0)
@@ -89,13 +93,15 @@ class SpooledClientConfig(BaseModel):
 class ResolvedConfig(BaseModel):
     """Resolved configuration with all defaults applied."""
 
-    api_key: str | None
-    access_token: str | None
-    refresh_token: str | None
-    admin_key: str | None
+    api_key: str | None = Field(repr=False)
+    access_token: str | None = Field(repr=False)
+    refresh_token: str | None = Field(repr=False)
+    admin_key: str | None = Field(repr=False)
     base_url: str
     ws_url: str
     grpc_address: str
+    grpc_use_tls: bool | None = None
+    grpc_root_certificates: bytes | None = Field(default=None, repr=False)
     timeout: float
     connect_timeout: float
     retry: RetryConfig
@@ -144,6 +150,8 @@ def resolve_config(config: SpooledClientConfig) -> ResolvedConfig:
         base_url=config.base_url.rstrip("/"),
         ws_url=config.get_ws_url().rstrip("/"),
         grpc_address=config.grpc_address,
+        grpc_use_tls=config.grpc_use_tls,
+        grpc_root_certificates=config.grpc_root_certificates,
         timeout=config.timeout,
         connect_timeout=config.connect_timeout,
         retry=config.retry,
@@ -171,6 +179,10 @@ def merge_client_config(current: ResolvedConfig, overrides: dict[str, Any]) -> S
     Every field is carried over -- headers, retry and circuit-breaker settings,
     user agent, timeouts, gRPC address and WebSocket URL -- not just the
     credentials and base URL. ``overrides`` entries that are ``None`` mean "keep".
+
+    A new ``api_key`` or ``access_token`` names another identity, so it replaces
+    the inherited key and tokens: kept, the old access token would win over the
+    new key. ``admin_key`` stays.
     """
     merged: dict[str, Any] = {
         "api_key": current.api_key,
@@ -179,6 +191,8 @@ def merge_client_config(current: ResolvedConfig, overrides: dict[str, Any]) -> S
         "admin_key": current.admin_key,
         "base_url": current.base_url,
         "grpc_address": current.grpc_address,
+        "grpc_use_tls": current.grpc_use_tls,
+        "grpc_root_certificates": current.grpc_root_certificates,
         "timeout": current.timeout,
         "connect_timeout": current.connect_timeout,
         "retry": current.retry,
@@ -192,5 +206,9 @@ def merge_client_config(current: ResolvedConfig, overrides: dict[str, Any]) -> S
     # URL it must be derived again if ``base_url`` is overridden.
     if current.ws_url != SpooledClientConfig(base_url=current.base_url).get_ws_url().rstrip("/"):
         merged["ws_url"] = current.ws_url
-    merged.update({key: value for key, value in overrides.items() if value is not None})
+    given = {key: value for key, value in overrides.items() if value is not None}
+    if "api_key" in given or "access_token" in given:
+        for key in ("api_key", "access_token", "refresh_token"):
+            merged[key] = None
+    merged.update(given)
     return SpooledClientConfig(**merged)

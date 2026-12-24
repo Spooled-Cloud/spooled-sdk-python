@@ -15,13 +15,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.14", "3.15"]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -42,12 +42,40 @@ jobs:
         run: |
           pytest tests/unit -v --cov=spooled --cov-report=term-missing
 
+  # What a user can end up with: the oldest versions the package allows, and no extras.
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+
+      - name: Check the lock file
+        run: |
+          python -m pip install uv
+          uv lock --check
+
+      - name: Run unit tests with the oldest dependencies
+        run: |
+          python -m venv oldest
+          oldest/bin/pip install -e ".[all]" pytest pytest-asyncio pytest-cov respx mypy
+          oldest/bin/pip install httpx==0.25.1 pydantic==2.4.0 websockets==12.0 grpcio==1.80.0 protobuf==6.33.5
+          oldest/bin/python -m pytest tests/unit --no-cov
+
+      - name: Run what needs no extra without any
+        run: |
+          python -m venv plain
+          plain/bin/pip install -e . pytest pytest-asyncio pytest-cov respx
+          plain/bin/python -m pytest --no-cov tests/unit/test_transport.py tests/unit/test_worker_resilience.py tests/unit/test_worker_drain.py tests/unit/test_server_contract.py tests/unit/test_path_segments.py tests/unit/test_sse_robustness.py tests/unit/test_public_api.py
+
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 

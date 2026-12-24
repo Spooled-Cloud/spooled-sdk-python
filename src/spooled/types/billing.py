@@ -8,8 +8,10 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from spooled.types.common import ResponseModel
 
-class BillingStatus(BaseModel):
+
+class BillingStatus(ResponseModel):
     """Billing status for an organization."""
 
     plan_tier: str
@@ -28,7 +30,7 @@ class CreatePortalParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class CreatePortalResponse(BaseModel):
+class CreatePortalResponse(ResponseModel):
     """Response from creating a billing portal session."""
 
     url: str

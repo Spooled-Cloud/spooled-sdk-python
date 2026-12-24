@@ -47,10 +47,10 @@ class TestShouldRetry:
         error = ValidationError()
         assert should_retry(error, 1, config) is False
 
-    def test_retry_on_generic_exception(self, config: RetryConfig) -> None:
-        """Test retry on generic exception."""
+    def test_no_retry_on_generic_exception(self, config: RetryConfig) -> None:
+        """Test an error that is not from the API or the network is final."""
         error = Exception("Something went wrong")
-        assert should_retry(error, 1, config) is True
+        assert should_retry(error, 1, config) is False
 
     def test_no_retry_with_zero_retries(self) -> None:
         """Test no retry when max_retries is 0."""
@@ -112,7 +112,7 @@ class TestCalculateDelay:
     def test_retry_after_override(self, config: RetryConfig) -> None:
         """Test retry_after from rate limit overrides calculation."""
         delay = calculate_delay(1, config, retry_after=45)
-        assert delay == 30.0  # Capped at max_delay
+        assert delay == 45.0  # Never earlier than the server asked
 
         delay = calculate_delay(1, config, retry_after=10)
         assert delay == 10.0  # Uses retry_after

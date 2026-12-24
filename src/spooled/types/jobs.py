@@ -9,29 +9,37 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
-from spooled.types.common import to_rfc3339
+from spooled.types.common import AwareDatetime, ResponseModel, to_rfc3339
 
 # Backend `tags` is serde_json::Value: object (`{"urgent": true}`) or string array.
 JsonTags = dict[str, Any] | list[Any] | None
 # Backend `payload` / `result` is serde_json::Value (any JSON).
 JsonValue = Any
 
-# POST /jobs/{id}/fail rejects an empty or longer-than-2048-character `error`
-# with 400, which would leave the job `processing` until its lease expired.
-FAIL_ERROR_MAX_LENGTH = 2048
+# The API stores up to 4096 bytes of a failure text. A longer one is cut here, at
+# a character boundary, and marked the way the API marks those it cuts itself.
+FAIL_ERROR_MAX_LENGTH = 4096
 FAIL_ERROR_FALLBACK = "Job failed"
+_TRUNCATED = "... [truncated]"
 
 
 def coerce_fail_error(message: object) -> str:
-    """Return ``message`` as a failure text the API will accept.
+    """Return ``message`` as a failure text the API stores as it is.
 
-    Empty text becomes ``"Job failed"``; text longer than 2048 characters is cut
-    to 2048. Python slices by code point, so a multi-byte character is never split.
+    Empty text becomes ``"Job failed"``; text over 4096 bytes is cut and marked.
+    NUL characters are removed: servers up to 0.1.131 cannot store them, and
+    would answer 500 until the job's lease has expired.
     """
     text = message if isinstance(message, str) else str(message)
+    text = text.replace("\x00", "")
     if not text:
         return FAIL_ERROR_FALLBACK
-    return text[:FAIL_ERROR_MAX_LENGTH]
+    # A lone surrogate (from a file name, for example) has no UTF-8 form.
+    data = text.encode("utf-8", "replace")
+    if len(data) > FAIL_ERROR_MAX_LENGTH:
+        data = data[: FAIL_ERROR_MAX_LENGTH - len(_TRUNCATED)]
+        return data.decode("utf-8", "ignore") + _TRUNCATED
+    return data.decode("utf-8")
 
 
 # Job status enum. Response models read ``status`` as ``JobStatus | str`` so a
@@ -55,8 +63,9 @@ class CreateJobParams(BaseModel):
     priority: int = Field(default=0, ge=-100, le=100)
     max_retries: int = Field(default=3, ge=0, le=100)
     timeout_seconds: int = Field(default=300, ge=1, le=86400)
-    scheduled_at: datetime | None = None
-    expires_at: datetime | None = None
+    # With a time zone. A time without one is refused, not guessed.
+    scheduled_at: AwareDatetime | None = None
+    expires_at: AwareDatetime | None = None
     idempotency_key: str | None = Field(default=None, max_length=255)
     tags: JsonTags = None
     parent_job_id: str | None = None
@@ -66,14 +75,14 @@ class CreateJobParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class CreateJobResponse(BaseModel):
+class CreateJobResponse(ResponseModel):
     """Response from creating a job."""
 
     id: str
     created: bool  # False if idempotent hit
 
 
-class Job(BaseModel):
+class Job(ResponseModel):
     """Full job model."""
 
     id: str
@@ -105,7 +114,7 @@ class Job(BaseModel):
     dependencies_met: bool | None = None
 
 
-class JobSummary(BaseModel):
+class JobSummary(ResponseModel):
     """Summary view of a job."""
 
     id: str
@@ -127,7 +136,7 @@ class JobSummary(BaseModel):
     completed_at: datetime | None = None
 
 
-class JobStats(BaseModel):
+class JobStats(ResponseModel):
     """Job statistics."""
 
     pending: int
@@ -203,7 +212,7 @@ class ListJobsParams(BaseModel):
         return _job_list_query(self)
 
 
-class BatchJobStatus(BaseModel):
+class BatchJobStatus(ResponseModel):
     """Status of a single job in batch status lookup.
 
     ``GET /jobs/status`` sends ``retry_count``, not ``attempt``, and has no
@@ -218,7 +227,7 @@ class BatchJobStatus(BaseModel):
     completed_at: datetime | None = None
 
 
-class BoostPriorityResponse(BaseModel):
+class BoostPriorityResponse(ResponseModel):
     """Response from boosting job priority."""
 
     job_id: str
@@ -232,12 +241,12 @@ class BulkJobItem(BaseModel):
     payload: JsonValue
     priority: int | None = None
     idempotency_key: str | None = None
-    scheduled_at: datetime | None = None
+    scheduled_at: AwareDatetime | None = None
 
     model_config = {"extra": "forbid"}
 
 
-class BulkJobResult(BaseModel):
+class BulkJobResult(ResponseModel):
     """Result of a single job in bulk enqueue."""
 
     index: int
@@ -258,7 +267,7 @@ class BulkEnqueueParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class BulkEnqueueResponse(BaseModel):
+class BulkEnqueueResponse(ResponseModel):
     """Response from bulk enqueueing jobs."""
 
     succeeded: list[BulkJobResult]
@@ -274,12 +283,13 @@ class ClaimJobsParams(BaseModel):
     queue_name: str = Field(..., min_length=1, max_length=100)
     worker_id: str
     limit: int = Field(default=1, ge=1, le=100)
-    lease_duration_secs: int = Field(default=30, ge=5, le=3600)
+    # Omitted, the server's own default applies (30 s on Spooled Cloud).
+    lease_duration_secs: int | None = Field(default=None, ge=5, le=3600)
 
     model_config = {"extra": "forbid"}
 
 
-class ClaimedJob(BaseModel):
+class ClaimedJob(ResponseModel):
     """A claimed job ready for processing.
 
     ``lease_id`` is the lease fencing token returned by the backend on claim;
@@ -298,7 +308,7 @@ class ClaimedJob(BaseModel):
     lease_id: str | None = None
 
 
-class ClaimJobsResponse(BaseModel):
+class ClaimJobsResponse(ResponseModel):
     """Response from claiming jobs."""
 
     jobs: list[ClaimedJob]
@@ -318,7 +328,7 @@ class CompleteJobParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class CompleteJobResponse(BaseModel):
+class CompleteJobResponse(ResponseModel):
     """Response from completing a job."""
 
     success: bool
@@ -332,13 +342,18 @@ class FailJobParams(BaseModel):
     """
 
     worker_id: str
-    error: str = Field(..., min_length=1, max_length=FAIL_ERROR_MAX_LENGTH)
+    error: str = Field(..., min_length=1)
     lease_id: str | None = None
 
     model_config = {"extra": "forbid"}
 
+    @field_validator("error")
+    @classmethod
+    def fit_error(cls, value: str) -> str:
+        return coerce_fail_error(value)
 
-class FailJobResponse(BaseModel):
+
+class FailJobResponse(ResponseModel):
     """Response from failing a job."""
 
     success: bool
@@ -353,7 +368,8 @@ class JobHeartbeatParams(BaseModel):
     """
 
     worker_id: str
-    lease_duration_secs: int = Field(default=30, ge=5, le=3600)
+    # Omitted, the job keeps the length its lease has.
+    lease_duration_secs: int | None = Field(default=None, ge=5, le=3600)
     lease_id: str | None = None
 
     model_config = {"extra": "forbid"}
@@ -385,7 +401,7 @@ class ListDlqParams(BaseModel):
         return _job_list_query(self)
 
 
-class JobHistoryEvent(BaseModel):
+class JobHistoryEvent(ResponseModel):
     """One recorded lifecycle event of a job (``GET /jobs/{id}/history``).
 
     ``event_type`` is a free-form string (for example ``created``,
@@ -425,7 +441,7 @@ class RetryDlqParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class RetryDlqResponse(BaseModel):
+class RetryDlqResponse(ResponseModel):
     """Response from retrying DLQ jobs.
 
     A partial retry is still HTTP 200. ``skipped_jobs`` are the dead-lettered
@@ -489,7 +505,7 @@ class PurgeDlqParams(BaseModel):
         return payload
 
 
-class PurgeDlqResponse(BaseModel):
+class PurgeDlqResponse(ResponseModel):
     """Response from purging DLQ jobs."""
 
     purged_count: int

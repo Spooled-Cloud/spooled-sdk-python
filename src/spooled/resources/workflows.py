@@ -20,6 +20,7 @@ from spooled.types.workflows import (
     WorkflowJobStatus,
     WorkflowResponse,
 )
+from spooled.utils.path import id_segment
 
 if TYPE_CHECKING:
     from spooled.utils.async_http import AsyncHttpClient
@@ -66,7 +67,7 @@ class WorkflowJobsResource:
 
     def list(self, workflow_id: str) -> list[WorkflowJob]:
         """List all jobs in a workflow."""
-        data = self._http.get(f"/workflows/{workflow_id}")
+        data = self._http.get(f"/workflows/{id_segment(workflow_id, 'workflow id')}")
         return jobs_from_workflow_detail(data)
 
     def get(self, workflow_id: str, job_id: str) -> WorkflowJob:
@@ -84,7 +85,7 @@ class WorkflowJobsResource:
 
     def get_dependencies(self, job_id: str) -> JobWithDependencies:
         """Get job dependencies."""
-        data = self._http.get(f"/jobs/{job_id}/dependencies")
+        data = self._http.get(f"/jobs/{id_segment(job_id, 'job id')}/dependencies")
         return JobWithDependencies.model_validate(data)
 
     def add_dependencies(
@@ -93,7 +94,9 @@ class WorkflowJobsResource:
         """Add dependencies to a job."""
         if isinstance(params, dict):
             params = AddDependenciesParams.model_validate(params)
-        data = self._http.post(f"/jobs/{job_id}/dependencies", params.to_payload())
+        data = self._http.post(
+            f"/jobs/{id_segment(job_id, 'job id')}/dependencies", params.to_payload()
+        )
         return AddDependenciesResponse.model_validate(data)
 
 
@@ -105,7 +108,7 @@ class AsyncWorkflowJobsResource:
 
     async def list(self, workflow_id: str) -> list[WorkflowJob]:
         """List all jobs in a workflow."""
-        data = await self._http.get(f"/workflows/{workflow_id}")
+        data = await self._http.get(f"/workflows/{id_segment(workflow_id, 'workflow id')}")
         return jobs_from_workflow_detail(data)
 
     async def get(self, workflow_id: str, job_id: str) -> WorkflowJob:
@@ -123,7 +126,7 @@ class AsyncWorkflowJobsResource:
 
     async def get_dependencies(self, job_id: str) -> JobWithDependencies:
         """Get job dependencies."""
-        data = await self._http.get(f"/jobs/{job_id}/dependencies")
+        data = await self._http.get(f"/jobs/{id_segment(job_id, 'job id')}/dependencies")
         return JobWithDependencies.model_validate(data)
 
     async def add_dependencies(
@@ -132,7 +135,9 @@ class AsyncWorkflowJobsResource:
         """Add dependencies to a job."""
         if isinstance(params, dict):
             params = AddDependenciesParams.model_validate(params)
-        data = await self._http.post(f"/jobs/{job_id}/dependencies", params.to_payload())
+        data = await self._http.post(
+            f"/jobs/{id_segment(job_id, 'job id')}/dependencies", params.to_payload()
+        )
         return AddDependenciesResponse.model_validate(data)
 
 
@@ -167,17 +172,17 @@ class WorkflowsResource(BaseResource):
 
     def get(self, workflow_id: str) -> WorkflowResponse:
         """Get a workflow by ID."""
-        data = self._http.get(f"/workflows/{workflow_id}")
+        data = self._http.get(f"/workflows/{id_segment(workflow_id, 'workflow id')}")
         return WorkflowResponse.model_validate(data)
 
     def cancel(self, workflow_id: str) -> WorkflowResponse:
         """Cancel a workflow."""
-        data = self._http.post(f"/workflows/{workflow_id}/cancel")
+        data = self._http.post(f"/workflows/{id_segment(workflow_id, 'workflow id')}/cancel")
         return WorkflowResponse.model_validate(data)
 
     def retry(self, workflow_id: str) -> WorkflowResponse:
         """Retry a failed workflow."""
-        data = self._http.post(f"/workflows/{workflow_id}/retry")
+        data = self._http.post(f"/workflows/{id_segment(workflow_id, 'workflow id')}/retry")
         return WorkflowResponse.model_validate(data)
 
 
@@ -214,15 +219,15 @@ class AsyncWorkflowsResource(AsyncBaseResource):
 
     async def get(self, workflow_id: str) -> WorkflowResponse:
         """Get a workflow by ID."""
-        data = await self._http.get(f"/workflows/{workflow_id}")
+        data = await self._http.get(f"/workflows/{id_segment(workflow_id, 'workflow id')}")
         return WorkflowResponse.model_validate(data)
 
     async def cancel(self, workflow_id: str) -> WorkflowResponse:
         """Cancel a workflow."""
-        data = await self._http.post(f"/workflows/{workflow_id}/cancel")
+        data = await self._http.post(f"/workflows/{id_segment(workflow_id, 'workflow id')}/cancel")
         return WorkflowResponse.model_validate(data)
 
     async def retry(self, workflow_id: str) -> WorkflowResponse:
         """Retry a failed workflow."""
-        data = await self._http.post(f"/workflows/{workflow_id}/retry")
+        data = await self._http.post(f"/workflows/{id_segment(workflow_id, 'workflow id')}/retry")
         return WorkflowResponse.model_validate(data)

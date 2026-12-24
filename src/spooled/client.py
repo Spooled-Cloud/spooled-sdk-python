@@ -17,7 +17,7 @@ from spooled.config import (
     resolve_config,
     validate_config,
 )
-from spooled.errors import AuthenticationError
+from spooled.errors import AuthenticationError, UnsupportedOperationError
 from spooled.resources.admin import AdminResource
 from spooled.resources.api_keys import ApiKeysResource
 from spooled.resources.auth import AuthResource
@@ -263,7 +263,9 @@ class SpooledClient:
         """
         Get gRPC client (lazy-loaded).
 
-        The gRPC client is created on first access.
+        The gRPC client is created on first access, from ``grpc_address``,
+        ``grpc_use_tls``, ``grpc_root_certificates`` and ``timeout`` of this
+        client. It needs an API key.
 
         Example:
             >>> job = client.grpc.queue.enqueue(
@@ -272,6 +274,11 @@ class SpooledClient:
             ... )
         """
         if self._grpc is None:
+            if not self._config.api_key:
+                raise UnsupportedOperationError(
+                    "The gRPC API takes an API key, not an access token. "
+                    "Create the client with api_key=... to use client.grpc"
+                )
             try:
                 from spooled.grpc.client import SpooledGrpcClient
             except ImportError as e:
@@ -279,21 +286,14 @@ class SpooledClient:
                     'gRPC package required. Install with: pip install "spooled[grpc]"'
                 ) from e
 
-            # Use the configured gRPC address (default: grpc.spooled.cloud:443, as in
-            # the docs and the other SDKs). It is a different host/port from the REST
-            # API, so it must not be derived from base_url; self-hosted servers set
-            # ``grpc_address`` explicitly. TLS is auto-detected: on unless the host
-            # is localhost.
-            grpc_address = self._config.grpc_address
-
-            # Get API key or token for auth
-            api_key = self._config.api_key
-            if not api_key and self._config.access_token:
-                api_key = self._config.access_token
-
+            # A different host and port from the REST API, so it is not derived from
+            # base_url (default: grpc.spooled.cloud:443, as in the other SDKs).
             self._grpc = SpooledGrpcClient(
-                address=grpc_address,
-                api_key=api_key or "",
+                address=self._config.grpc_address,
+                api_key=self._config.api_key,
+                use_tls=self._config.grpc_use_tls,
+                root_certificates=self._config.grpc_root_certificates,
+                timeout=self._config.timeout,
             )
 
         return self._grpc
@@ -302,9 +302,10 @@ class SpooledClient:
         self,
         type: Literal["websocket", "sse"] = "websocket",
         auto_reconnect: bool = True,
-        max_reconnect_attempts: int = 10,
+        max_reconnect_attempts: int | None = None,
         reconnect_delay: float = 1.0,
         max_reconnect_delay: float = 30.0,
+        retry_first_connect: bool = False,
     ) -> SpooledRealtime:
         """
         Create a unified realtime client.
@@ -315,9 +316,12 @@ class SpooledClient:
         Args:
             type: Connection type ('websocket' or 'sse')
             auto_reconnect: Whether to automatically reconnect on disconnect
-            max_reconnect_attempts: Maximum reconnection attempts
+            max_reconnect_attempts: Failed attempts in a row after which the client
+                gives up. By default it goes on until ``disconnect()``
             reconnect_delay: Base delay between reconnection attempts (seconds)
             max_reconnect_delay: Maximum delay between reconnection attempts
+            retry_first_connect: Go on trying in the background when the first
+                ``connect()`` fails. Otherwise it raises and the client stops
 
         Returns:
             SpooledRealtime client instance
@@ -354,11 +358,13 @@ class SpooledClient:
             max_reconnect_attempts=max_reconnect_attempts,
             reconnect_delay=reconnect_delay,
             max_reconnect_delay=max_reconnect_delay,
+            retry_first_connect=retry_first_connect,
             debug=self._config.debug_fn,
             # Each (re)connect mints a token via the cached exchange rather than
             # reusing the short-lived one captured above, so long-lived streams
             # survive token expiry without re-logging-in on every reconnect.
             token_provider=self.get_jwt_token,
+            on_token_refused=lambda: self.get_jwt_token(force_refresh=True),
         )
 
         return SpooledRealtime(options)
@@ -382,8 +388,9 @@ class SpooledClient:
         merged with the current configuration.
 
         Args:
-            api_key: Override API key
-            access_token: Override access token
+            api_key: Override API key. Replaces the current access and refresh token too
+            access_token: Override access token. Replaces the current API key and
+                refresh token too
             refresh_token: Override refresh token
             admin_key: Override admin key
             base_url: Override base URL
@@ -440,7 +447,7 @@ class SpooledClient:
         """
         # A user-supplied access token is used as-is, renewed only when we can.
         if self._config.access_token:
-            self._refresh_static_token_if_due()
+            self._refresh_static_token_if_due(force=force_refresh)
             return self._config.access_token
 
         if not self._config.api_key:
@@ -459,13 +466,13 @@ class SpooledClient:
             self._cached_jwt_exp = decode_jwt_exp(response.access_token)
             return self._cached_jwt
 
-    def _refresh_static_token_if_due(self) -> None:
+    def _refresh_static_token_if_due(self, *, force: bool = False) -> None:
         """Renew a configured access token that is about to expire (needs a refresh token)."""
         config = self._config
         if not (config.access_token and config.refresh_token and config.auto_refresh_token):
             return
         exp = decode_jwt_exp(config.access_token)
-        if exp is not None and jwt_needs_refresh(exp, time.time()):
+        if force or (exp is not None and jwt_needs_refresh(exp, time.time())):
             self._http.refresh_now()
 
     def _refresh_access_token(self) -> str:

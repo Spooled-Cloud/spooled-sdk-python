@@ -15,6 +15,7 @@ from spooled.types.queues import (
     ResumeQueueResponse,
     UpdateQueueConfigParams,
 )
+from spooled.utils.path import name_segment
 
 
 class QueuesResource(BaseResource):
@@ -27,7 +28,7 @@ class QueuesResource(BaseResource):
 
     def get(self, name: str) -> QueueConfig:
         """Get queue configuration by name."""
-        data = self._http.get(f"/queues/{name}")
+        data = self._http.get(f"/queues/{name_segment(name, 'queue name')}")
         return QueueConfig.model_validate(data)
 
     def update_config(
@@ -36,12 +37,15 @@ class QueuesResource(BaseResource):
         """Update queue configuration."""
         if isinstance(config, dict):
             config = UpdateQueueConfigParams.model_validate(config)
-        data = self._http.put(f"/queues/{name}/config", config.model_dump(exclude_none=True))
+        data = self._http.put(
+            f"/queues/{name_segment(name, 'queue name')}/config",
+            config.model_dump(exclude_none=True),
+        )
         return QueueConfig.model_validate(data)
 
     def get_stats(self, name: str) -> QueueStats:
         """Get queue statistics."""
-        data = self._http.get(f"/queues/{name}/stats")
+        data = self._http.get(f"/queues/{name_segment(name, 'queue name')}/stats")
         return QueueStats.model_validate(data)
 
     def pause(self, name: str, reason: str | None = None) -> PauseQueueResponse:
@@ -50,12 +54,12 @@ class QueuesResource(BaseResource):
         # on every request, and the API's optional-body extractor then treats an
         # empty body as invalid JSON and answers 400.
         body = {"reason": reason} if reason else {}
-        data = self._http.post(f"/queues/{name}/pause", body)
+        data = self._http.post(f"/queues/{name_segment(name, 'queue name')}/pause", body)
         return PauseQueueResponse.model_validate(data)
 
     def resume(self, name: str) -> ResumeQueueResponse:
         """Resume a paused queue."""
-        data = self._http.post(f"/queues/{name}/resume")
+        data = self._http.post(f"/queues/{name_segment(name, 'queue name')}/resume")
         return ResumeQueueResponse.model_validate(data)
 
     def delete(self, name: str, delete_jobs: bool = False) -> None:
@@ -66,7 +70,7 @@ class QueuesResource(BaseResource):
         (``DELETE /queues/{name}?delete_jobs=true``).
         """
         params = {"delete_jobs": True} if delete_jobs else None
-        self._http.delete(f"/queues/{name}", params=params)
+        self._http.delete(f"/queues/{name_segment(name, 'queue name')}", params=params)
 
 
 class AsyncQueuesResource(AsyncBaseResource):
@@ -79,7 +83,7 @@ class AsyncQueuesResource(AsyncBaseResource):
 
     async def get(self, name: str) -> QueueConfig:
         """Get queue configuration by name."""
-        data = await self._http.get(f"/queues/{name}")
+        data = await self._http.get(f"/queues/{name_segment(name, 'queue name')}")
         return QueueConfig.model_validate(data)
 
     async def update_config(
@@ -88,24 +92,27 @@ class AsyncQueuesResource(AsyncBaseResource):
         """Update queue configuration."""
         if isinstance(config, dict):
             config = UpdateQueueConfigParams.model_validate(config)
-        data = await self._http.put(f"/queues/{name}/config", config.model_dump(exclude_none=True))
+        data = await self._http.put(
+            f"/queues/{name_segment(name, 'queue name')}/config",
+            config.model_dump(exclude_none=True),
+        )
         return QueueConfig.model_validate(data)
 
     async def get_stats(self, name: str) -> QueueStats:
         """Get queue statistics."""
-        data = await self._http.get(f"/queues/{name}/stats")
+        data = await self._http.get(f"/queues/{name_segment(name, 'queue name')}/stats")
         return QueueStats.model_validate(data)
 
     async def pause(self, name: str, reason: str | None = None) -> PauseQueueResponse:
         """Pause a queue."""
         # Always send a JSON object (see the sync variant).
         body = {"reason": reason} if reason else {}
-        data = await self._http.post(f"/queues/{name}/pause", body)
+        data = await self._http.post(f"/queues/{name_segment(name, 'queue name')}/pause", body)
         return PauseQueueResponse.model_validate(data)
 
     async def resume(self, name: str) -> ResumeQueueResponse:
         """Resume a paused queue."""
-        data = await self._http.post(f"/queues/{name}/resume")
+        data = await self._http.post(f"/queues/{name_segment(name, 'queue name')}/resume")
         return ResumeQueueResponse.model_validate(data)
 
     async def delete(self, name: str, delete_jobs: bool = False) -> None:
@@ -116,4 +123,4 @@ class AsyncQueuesResource(AsyncBaseResource):
         (``DELETE /queues/{name}?delete_jobs=true``).
         """
         params = {"delete_jobs": True} if delete_jobs else None
-        await self._http.delete(f"/queues/{name}", params=params)
+        await self._http.delete(f"/queues/{name_segment(name, 'queue name')}", params=params)

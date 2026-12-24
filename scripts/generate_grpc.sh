@@ -11,7 +11,9 @@ OUTPUT_DIR="$PROJECT_DIR/src/spooled/grpc/stubs"
 # Create output directory
 mkdir -p "$OUTPUT_DIR"
 
-# Generate Python gRPC stubs
+# Generate Python gRPC stubs.
+# Use grpcio-tools 1.80.0: the stubs refuse a grpcio or protobuf older than the generator's,
+# so a newer one raises the floors of the grpc extra.
 python -m grpc_tools.protoc \
     -I"$PROTO_DIR" \
     --python_out="$OUTPUT_DIR" \

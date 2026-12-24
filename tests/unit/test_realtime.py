@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from spooled.realtime._core import WebSocketLink, _Session, event_from_sse
 from spooled.realtime.events import (
     SERVER_EVENT_MAP,
     PingCommand,
@@ -15,7 +16,6 @@ from spooled.realtime.events import (
     SubscribeCommand,
     UnsubscribeCommand,
 )
-from spooled.realtime.sse import _event_from_sse_payload
 from spooled.realtime.websocket import (
     ConnectionState,
     SubscriptionFilter,
@@ -215,7 +215,9 @@ def _connected_ws_client() -> tuple[Any, _FakeWebSocket]:
         WebSocketConnectionOptions(ws_url="wss://api.example.test", token="tok")
     )
     fake = _FakeWebSocket()
-    client._ws = fake
+    session = _Session()
+    session.link = WebSocketLink(fake, client._filters)
+    client._connection._session = session
     client._state = ConnectionState.CONNECTED
     return client, fake
 
@@ -299,9 +301,9 @@ class TestSSEEnvelopeUnwrap:
 
     def test_unwraps_envelope_to_inner_fields(self) -> None:
         """An enveloped SSE payload maps type and unwraps data verbatim."""
-        event = _event_from_sse_payload(
+        event = event_from_sse(
             "job.completed",
-            {"type": "JobCompleted", "data": {"job_id": "j1", "duration_ms": 5}},
+            '{"type": "JobCompleted", "data": {"job_id": "j1", "duration_ms": 5}}',
         )
         assert event is not None
         assert event.type == "job.completed"
@@ -309,7 +311,7 @@ class TestSSEEnvelopeUnwrap:
 
     def test_falls_back_to_event_name_when_not_enveloped(self) -> None:
         """A flat payload keeps working via the dotted SSE event name."""
-        event = _event_from_sse_payload("job.created", {"job_id": "j2"})
+        event = event_from_sse("job.created", '{"job_id": "j2"}')
         assert event is not None
         assert event.type == "job.created"
         assert event.data == {"job_id": "j2"}

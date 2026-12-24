@@ -9,11 +9,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from spooled.types.common import ResponseModel
+
 # Backend queue settings is serde_json::Value (any JSON).
 JsonValue = Any
 
 
-class QueueConfig(BaseModel):
+class QueueConfig(ResponseModel):
     """Full queue configuration."""
 
     id: str
@@ -28,7 +30,7 @@ class QueueConfig(BaseModel):
     updated_at: datetime
 
 
-class QueueConfigSummary(BaseModel):
+class QueueConfigSummary(ResponseModel):
     """Summary view of queue configuration."""
 
     queue_name: str
@@ -38,7 +40,7 @@ class QueueConfigSummary(BaseModel):
     enabled: bool
 
 
-class QueueStats(BaseModel):
+class QueueStats(ResponseModel):
     """Queue statistics."""
 
     queue_name: str
@@ -46,6 +48,7 @@ class QueueStats(BaseModel):
     processing_jobs: int
     completed_jobs_24h: int
     failed_jobs_24h: int
+    deadletter_jobs: int | None = None
     avg_processing_time_ms: float | None = None
     max_job_age_seconds: int | None = None
     active_workers: int
@@ -63,7 +66,7 @@ class UpdateQueueConfigParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class PauseQueueResponse(BaseModel):
+class PauseQueueResponse(ResponseModel):
     """Response from pausing a queue."""
 
     queue_name: str
@@ -72,7 +75,7 @@ class PauseQueueResponse(BaseModel):
     reason: str | None = None
 
 
-class ResumeQueueResponse(BaseModel):
+class ResumeQueueResponse(ResponseModel):
     """Response from resuming a queue."""
 
     queue_name: str

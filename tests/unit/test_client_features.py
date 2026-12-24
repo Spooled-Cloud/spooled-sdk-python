@@ -205,7 +205,7 @@ class TestSpooledRealtimeUnified:
 
             assert options.type == "websocket"
             assert options.auto_reconnect is True
-            assert options.max_reconnect_attempts == 10
+            assert options.max_reconnect_attempts is None
             assert options.reconnect_delay == 1.0
             assert options.max_reconnect_delay == 30.0
         except ImportError:
@@ -682,10 +682,9 @@ def test_sse_queue_filter_streams_job_events_not_stats() -> None:
 
 
 def test_sync_sse_client_parses_a_real_event_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The sync SSE client must keep the response open and hand sseclient raw
-    bytes. It used to enter client.stream() by hand (the GC closed the stream at
-    once) and pass iter_lines() (sseclient raised TypeError on the first line),
-    so no event was ever yielded."""
+    """The sync SSE client must keep the response open. It used to enter
+    client.stream() by hand (the GC closed the stream at once), so no event was
+    ever yielded."""
     try:
         import httpx
 
@@ -693,8 +692,6 @@ def test_sync_sse_client_parses_a_real_event_stream(monkeypatch: pytest.MonkeyPa
         from spooled.realtime.sse import SSEClient
     except ImportError:
         pytest.skip("realtime module not available")
-    if sse_module.sseclient is None:
-        pytest.skip("sseclient-py not installed")
 
     body = (
         b": connected\n\n"

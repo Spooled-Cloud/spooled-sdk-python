@@ -8,8 +8,10 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from spooled.types.common import AwareDatetime, ResponseModel
 
-class ApiKey(BaseModel):
+
+class ApiKey(ResponseModel):
     """Full API key model.
 
     ``last_used`` is coarse by design: the backend writes it at most once per
@@ -30,7 +32,7 @@ class ApiKey(BaseModel):
     expires_at: datetime | None = None
 
 
-class ApiKeySummary(BaseModel):
+class ApiKeySummary(ResponseModel):
     """Summary view of an API key.
 
     ``last_used`` carries the same 5-minute write coalescing as
@@ -47,6 +49,8 @@ class ApiKeySummary(BaseModel):
     created_at: datetime
     last_used: datetime | None = None
     expires_at: datetime | None = None
+    # A key of the platform itself (the dashboard's session, for example).
+    is_system: bool = False
 
 
 class CreateApiKeyParams(BaseModel):
@@ -55,17 +59,28 @@ class CreateApiKeyParams(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     queues: list[str] | None = None
     rate_limit: int | None = Field(default=None, ge=1)
-    expires_at: datetime | None = None
+    # With a time zone. A time without one is refused, not guessed.
+    expires_at: AwareDatetime | None = None
 
     model_config = {"extra": "forbid"}
 
 
-class CreateApiKeyResponse(BaseModel):
+class ListApiKeysParams(BaseModel):
+    """Paging of ``GET /api-keys``: newest first, 100 per page unless told otherwise."""
+
+    limit: int | None = Field(default=None, ge=1, le=100)
+    offset: int | None = Field(default=None, ge=0)
+
+    model_config = {"extra": "forbid"}
+
+
+class CreateApiKeyResponse(ResponseModel):
     """Response from creating an API key."""
 
     id: str
     key: str  # Raw key - only shown once!
     name: str
+    queues: list[str] | None = None
     created_at: datetime
     expires_at: datetime | None = None
 

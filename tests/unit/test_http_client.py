@@ -307,7 +307,7 @@ class TestHttpClientErrors:
 
         with pytest.raises(ServerError) as exc_info:
             http_client.get("/jobs")
-        assert exc_info.value.message == "Unknown error"
+        assert exc_info.value.message == ("HTTP 500 Internal Server Error: Internal Server Error")
 
 
 class TestHttpClientNonJsonResponse:

@@ -16,6 +16,7 @@ from spooled.types.api_keys import (
     ApiKeySummary,
     CreateApiKeyParams,
     CreateApiKeyResponse,
+    ListApiKeysParams,
     UpdateApiKeyParams,
 )
 from spooled.types.auth import (
@@ -29,6 +30,7 @@ from spooled.types.auth import (
     StartEmailLoginResponse,
     ValidateParams,
     ValidateResponse,
+    VerifyEmailLoginResponse,
 )
 from spooled.types.billing import (
     BillingStatus,
@@ -238,6 +240,7 @@ __all__ = [
     # API Keys
     "ApiKey",
     "ApiKeySummary",
+    "ListApiKeysParams",
     "CreateApiKeyParams",
     "CreateApiKeyResponse",
     "UpdateApiKeyParams",
@@ -270,6 +273,7 @@ __all__ = [
     "ValidateParams",
     "ValidateResponse",
     "StartEmailLoginResponse",
+    "VerifyEmailLoginResponse",
     "CheckEmailResponse",
     # Health
     "HealthResponse",

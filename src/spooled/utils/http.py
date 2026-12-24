@@ -4,18 +4,27 @@ Synchronous HTTP client using httpx.
 
 from __future__ import annotations
 
+import contextlib
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from typing import Any, TypeVar
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
 from spooled.config import API_BASE_PATH, ResolvedConfig
-from spooled.errors import NetworkError, TimeoutError, create_error_from_response
+from spooled.errors import (
+    NetworkError,
+    SpooledError,
+    TimeoutError,
+    create_error_from_response,
+    is_api_answer,
+)
 from spooled.types.common import RateLimitInfo
+from spooled.utils.acks import AckOperation, is_no_verdict, is_recorded, may_have_arrived
 from spooled.utils.casing import convert_query_params, convert_request, convert_response
-from spooled.utils.circuit_breaker import CircuitBreaker
+from spooled.utils.circuit_breaker import CircuitBreaker, is_outage
 from spooled.utils.retry import with_retry
 
 T = TypeVar("T")
@@ -26,6 +35,25 @@ T = TypeVar("T")
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 
 
+# (timeout, skip_retry) for the requests of the current context.
+_call_limits: ContextVar[tuple[float, bool] | None] = ContextVar("spooled_limits", default=None)
+
+
+@contextlib.contextmanager
+def call_limits(*, timeout: float, skip_retry: bool) -> Iterator[None]:
+    """Limit the API calls made in this block, on either client.
+
+    ``timeout`` never prolongs the one the client was configured with.
+    A worker needs that for its acks and heartbeats. Parameters on the resource
+    methods would break every subclass and test double without them.
+    """
+    token = _call_limits.set((timeout, skip_retry))
+    try:
+        yield
+    finally:
+        _call_limits.reset(token)
+
+
 def _is_idempotent(
     method: str,
     body: Any = None,
@@ -34,23 +62,128 @@ def _is_idempotent(
     """Decide whether a request is safe to auto-retry.
 
     GET/PUT/DELETE/HEAD/OPTIONS are idempotent by definition. Non-idempotent
-    methods (POST/PATCH) are only considered safe to replay when an idempotency
-    key is supplied — either via an ``Idempotency-Key`` header or an
-    ``idempotency_key`` field in the request body — so the backend can
-    de-duplicate a replayed write (e.g. avoid creating duplicate jobs).
+    methods (POST/PATCH) are only considered safe to replay when the request body
+    carries an ``idempotency_key``, so the backend can de-duplicate a replayed
+    write (e.g. avoid creating duplicate jobs). A blank key does not count, and
+    neither does an ``Idempotency-Key`` header: the API ignores both.
     """
     if method.upper() in IDEMPOTENT_METHODS:
         return True
 
-    if headers:
-        for key, value in headers.items():
-            if key.lower() == "idempotency-key" and value:
-                return True
+    key = body.get("idempotency_key") if isinstance(body, dict) else None
+    return isinstance(key, str) and bool(key.strip())
 
-    if isinstance(body, dict):
-        return bool(body.get("idempotency_key"))
 
-    return False
+def _error_for(response: httpx.Response) -> SpooledError:
+    """The typed error for an answer that is not a success."""
+    status = response.status_code
+    if 300 <= status < 400:
+        # Not followed: a redirect would carry the admin key and the webhook
+        # token to another host, and turn a POST into a GET.
+        target = urlsplit(response.headers.get("Location", ""))._replace(query="", fragment="")
+        redirect = SpooledError(
+            f"The server redirected the request to {target.geturl() or 'another address'}. "
+            "Redirects are not followed; set base_url to the final address.",
+            status_code=status,
+            code="REDIRECT",
+        )
+        redirect._from_api = is_api_answer(None, response.headers)
+        return redirect
+    try:
+        body: Any = response.json()
+    except Exception:
+        # Not from the API: say what it is instead of "Unknown error".
+        text = response.text.strip()
+        body = f"HTTP {status} {response.reason_phrase}".rstrip()
+        if text and "html" not in response.headers.get("Content-Type", ""):
+            body = f"{body}: {text[:200]}"
+    if (
+        isinstance(body, dict)
+        and body
+        and not body.keys() & {"code", "message", "details", "error"}
+    ):
+        # Not the API's error form, for example the report of /health.
+        body = {"message": f"HTTP {status} {response.reason_phrase}".rstrip(), "details": body}
+    return create_error_from_response(
+        status, body, response.headers.get("X-Request-Id"), response.headers
+    )
+
+
+def _body_of(response: httpx.Response) -> Any:
+    """The decoded body of a successful answer."""
+    if response.status_code == 204:
+        return None
+    content_type = response.headers.get("Content-Type", "")
+    if "application/json" in content_type:
+        try:
+            return response.json()
+        except ValueError as e:
+            raise SpooledError(
+                "The server's answer is not valid JSON",
+                status_code=response.status_code,
+                code="INVALID_RESPONSE",
+                request_id=response.headers.get("X-Request-Id"),
+            ) from e
+    is_page = "text/html" in content_type or (
+        # The text of a proxy. The API answers in JSON, except for its metrics.
+        content_type.startswith("text/")
+        and response.request.url.path.startswith(f"{API_BASE_PATH}/")
+    )
+    if is_page and not is_api_answer(None, response.headers):
+        # A login page or a parked domain. Taken for an answer, it would make a
+        # heartbeat or a delete look successful.
+        raise SpooledError(
+            "The server answered with a web page instead of JSON. Is base_url right?",
+            status_code=response.status_code,
+            code="INVALID_RESPONSE",
+        )
+    # Non-JSON response (e.g., Prometheus metrics)
+    return response.text
+
+
+class _Call:
+    """What the tries of one ``request()`` share."""
+
+    def __init__(
+        self,
+        config: ResolvedConfig,
+        breaker: CircuitBreaker | None,
+        ack: AckOperation | None,
+    ) -> None:
+        limits = _call_limits.get()
+        # None: whatever the client is configured with.
+        self.timeout: float | None = None
+        if limits is not None and limits[0] < config.timeout:
+            self.timeout = limits[0]
+        self.skip_retry = limits is not None and limits[1]
+        self._breaker = breaker
+        self._ack = ack
+        self._answer_lost = False
+        self._counted = False
+
+    def begin(self) -> Any:
+        """Before a try; raises ``CircuitBreakerOpenError`` when the breaker is open."""
+        return None if self._breaker is None else self._breaker.begin()
+
+    def end(self, attempt: Any, error: BaseException | None) -> None:
+        """After a try. A failing call counts once, however often it was tried."""
+        if self._breaker is None:
+            return
+        if error is not None and is_outage(error):
+            if self._counted:
+                self._breaker.release(attempt)
+                return
+            self._counted = True
+        self._breaker.end(attempt, error)
+
+    def is_recorded(self, error: Exception) -> bool:
+        """Whether an ack that ends in ``error`` was carried out by an earlier try."""
+        if self._ack is None:
+            return False
+        if self._answer_lost and is_recorded(self._ack, error, True):
+            return True
+        self._answer_lost = self._answer_lost or may_have_arrived(error)
+        return False
 
 
 class HttpClient:
@@ -259,28 +392,11 @@ class HttpClient:
                     _allow_refresh=False,
                 )
 
-            try:
-                error_body = response.json()
-            except Exception:
-                error_body = None
+            raise _error_for(response)
 
-            request_id = response.headers.get("X-Request-Id")
-            raise create_error_from_response(
-                response.status_code, error_body, request_id, response.headers
-            )
-
-        # Parse response body
-        data: Any
-        content_type = response.headers.get("Content-Type", "")
-        if response.status_code == 204:
-            data = None
-        elif "application/json" in content_type:
-            data = response.json()
-            if not skip_response_conversion:
-                data = convert_response(data)
-        else:
-            # Non-JSON response (e.g., Prometheus metrics)
-            data = response.text
+        data = _body_of(response)
+        if not skip_response_conversion:
+            data = convert_response(data)
 
         if with_headers:
             return data, response.headers
@@ -302,6 +418,8 @@ class HttpClient:
         skip_retry: bool = False,
         idempotent: bool | None = None,
         with_headers: bool = False,
+        skip_circuit_breaker: bool = False,
+        ack: AckOperation | None = None,
     ) -> Any:
         """Make an HTTP request with retry and circuit breaker.
 
@@ -312,31 +430,47 @@ class HttpClient:
 
         ``with_headers=True`` returns ``(body, response headers)`` instead of
         the body alone (list endpoints read ``X-Has-More`` from them).
+
+        ``skip_circuit_breaker=True`` sends the request whatever the breaker
+        says. Acks and heartbeats need that: held back for as long as the
+        breaker stays open (30 s, the length of a default lease), every running
+        job would lose its lease and every finished result would be lost.
+
+        ``ack`` names the ack a request is, so that the refusal of a repeat
+        counts as success when the first answer got lost.
         """
         url = self._build_url(path, params, skip_api_prefix)
+        call = _Call(self.config, None if skip_circuit_breaker else self.circuit_breaker, ack)
 
         def execute() -> Any:
-            return self.circuit_breaker.execute(
-                lambda: self._execute_request(
+            attempt = call.begin()
+            try:
+                result = self._execute_request(
                     method,
                     url,
                     body=body,
                     raw_body=raw_body,
                     headers=headers,
-                    timeout=timeout,
+                    timeout=call.timeout if timeout is None else timeout,
                     skip_request_conversion=skip_request_conversion,
                     skip_response_conversion=skip_response_conversion,
                     with_headers=with_headers,
                 )
-            )
+            except BaseException as e:
+                call.end(attempt, e)
+                if isinstance(e, Exception) and call.is_recorded(e):
+                    return {"success": True}
+                raise
+            call.end(attempt, None)
+            return result
 
-        if skip_retry:
+        if skip_retry or call.skip_retry:
             return execute()
 
         def on_retry(attempt: int, error: Exception, delay: float) -> None:
             if self.config.debug_fn:
                 self.config.debug_fn(
-                    f"Retry attempt {attempt} after {delay:.0f}ms",
+                    f"Retry attempt {attempt} after {delay:.1f}s",
                     {"error": str(error)},
                 )
 
@@ -347,6 +481,8 @@ class HttpClient:
             idempotent=(
                 _is_idempotent(method, body, headers) if idempotent is None else idempotent
             ),
+            # Acks and heartbeats: only the API can say what became of the job.
+            also=is_no_verdict if skip_circuit_breaker else None,
         )
 
     def get(
@@ -360,6 +496,7 @@ class HttpClient:
         skip_response_conversion: bool = False,
         skip_retry: bool = False,
         with_headers: bool = False,
+        skip_circuit_breaker: bool = False,
     ) -> Any:
         """Make a GET request (``with_headers=True``: ``(body, headers)``)."""
         return self.request(
@@ -372,6 +509,7 @@ class HttpClient:
             skip_response_conversion=skip_response_conversion,
             skip_retry=skip_retry,
             with_headers=with_headers,
+            skip_circuit_breaker=skip_circuit_breaker,
         )
 
     def post(
@@ -387,6 +525,8 @@ class HttpClient:
         skip_response_conversion: bool = False,
         skip_retry: bool = False,
         idempotent: bool | None = None,
+        skip_circuit_breaker: bool = False,
+        ack: AckOperation | None = None,
     ) -> Any:
         """Make a POST request."""
         return self.request(
@@ -401,6 +541,8 @@ class HttpClient:
             skip_response_conversion=skip_response_conversion,
             skip_retry=skip_retry,
             idempotent=idempotent,
+            skip_circuit_breaker=skip_circuit_breaker,
+            ack=ack,
         )
 
     def put(

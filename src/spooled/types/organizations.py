@@ -9,6 +9,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from spooled.types.common import ResponseModel
+
 # Response models read plan tiers as ``PlanTier | str`` so a tier added by a
 # newer server still parses.
 PlanTier = Literal["free", "starter", "pro", "enterprise"]
@@ -17,7 +19,7 @@ PlanTier = Literal["free", "starter", "pro", "enterprise"]
 JsonValue = Any
 
 
-class Organization(BaseModel):
+class Organization(ResponseModel):
     """Full organization model."""
 
     id: str
@@ -32,11 +34,17 @@ class Organization(BaseModel):
     stripe_subscription_status: str | None = None
     stripe_current_period_end: datetime | None = None
     stripe_cancel_at_period_end: bool | None = None
+    billing_email_verified_at: datetime | None = None
+    # A new billing email that waits for its confirmation. Until then
+    # ``billing_email`` is the old one.
+    pending_billing_email: str | None = None
+    # Only in ``admin.list_organizations()``.
+    usage: JsonValue = None
     created_at: datetime
     updated_at: datetime
 
 
-class OrganizationSummary(BaseModel):
+class OrganizationSummary(ResponseModel):
     """Summary view of an organization."""
 
     id: str
@@ -46,7 +54,7 @@ class OrganizationSummary(BaseModel):
     created_at: datetime
 
 
-class OrganizationMember(BaseModel):
+class OrganizationMember(ResponseModel):
     """Organization member."""
 
     id: str
@@ -68,7 +76,7 @@ class CreateOrganizationParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class ApiKeyInfo(BaseModel):
+class ApiKeyInfo(ResponseModel):
     """API key info returned on organization creation."""
 
     id: str
@@ -77,7 +85,7 @@ class ApiKeyInfo(BaseModel):
     created_at: datetime
 
 
-class CreateOrganizationResponse(BaseModel):
+class CreateOrganizationResponse(ResponseModel):
     """Response from creating an organization."""
 
     organization: Organization
@@ -94,7 +102,7 @@ class UpdateOrganizationParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class PlanLimits(BaseModel):
+class PlanLimits(ResponseModel):
     """Plan limits."""
 
     tier: str
@@ -114,7 +122,7 @@ class PlanLimits(BaseModel):
     history_retention_days: int
 
 
-class UsageItem(BaseModel):
+class UsageItem(ResponseModel):
     """Single usage item."""
 
     current: int
@@ -123,7 +131,7 @@ class UsageItem(BaseModel):
     is_disabled: bool
 
 
-class ResourceUsage(BaseModel):
+class ResourceUsage(ResponseModel):
     """Resource usage breakdown."""
 
     jobs_today: UsageItem
@@ -136,7 +144,7 @@ class ResourceUsage(BaseModel):
     webhooks: UsageItem
 
 
-class UsageWarning(BaseModel):
+class UsageWarning(ResponseModel):
     """Usage warning."""
 
     resource: str
@@ -144,7 +152,7 @@ class UsageWarning(BaseModel):
     severity: Literal["warning", "critical"] | str
 
 
-class UsageInfo(BaseModel):
+class UsageInfo(ResponseModel):
     """Usage information."""
 
     plan: PlanTier | str
@@ -154,7 +162,7 @@ class UsageInfo(BaseModel):
     warnings: list[UsageWarning]
 
 
-class CheckSlugResponse(BaseModel):
+class CheckSlugResponse(ResponseModel):
     """Response from GET /organizations/check-slug."""
 
     available: bool
@@ -163,13 +171,13 @@ class CheckSlugResponse(BaseModel):
     suggestion: str | None = None
 
 
-class GenerateSlugResponse(BaseModel):
+class GenerateSlugResponse(ResponseModel):
     """Response from generating a slug."""
 
     slug: str
 
 
-class WebhookTokenResponse(BaseModel):
+class WebhookTokenResponse(ResponseModel):
     """Response containing webhook token."""
 
     webhook_token: str | None = None

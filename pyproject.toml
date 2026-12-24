@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "spooled"
-version = "1.7.0"
+version = "1.8.0"
 description = "Official Python SDK for Spooled Cloud job queue service"
 readme = "README.md"
 license = "Apache-2.0"
@@ -30,26 +30,34 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Typing :: Typed",
 ]
 requires-python = ">=3.10"
 
 dependencies = [
-    "httpx>=0.25.0",
-    "pydantic>=2.0.0",
+    # 0.25.1 is the first release that allows a patched h11.
+    "httpx>=0.25.1",
+    # 2.4.0 fixes PYSEC-2026-1812.
+    "pydantic>=2.4.0",
 ]
 
 [project.optional-dependencies]
 grpc = [
     # Keep runtime floors aligned with the checked-in generated stubs.
     "grpcio>=1.80.0",
-    "grpcio-tools>=1.80.0",
     # Generated protobuf code requires 6.31.1+. Use the patched 6.x security
     # floor for CVE-2026-0994 rather than permitting vulnerable 6.x releases.
     "protobuf>=6.33.5",
+    # Deprecated: the SDK does not use it. It stays until the next major version
+    # for programs that import it and have only this extra in their requirements.
+    "grpcio-tools>=1.80.0",
 ]
 realtime = [
     "websockets>=12.0",
+    # Deprecated, as grpcio-tools above.
     "sseclient-py>=1.8.0",
 ]
 worker = []
@@ -57,14 +65,16 @@ all = [
     "spooled[grpc,realtime,worker]",
 ]
 dev = [
-    "pytest>=7.4.0",
-    "pytest-asyncio>=0.23.0",
-    "pytest-cov>=4.1.0",
-    "respx>=0.21.0",
-    "mypy>=1.8.0",
-    "types-protobuf>=5.29.0",
-    "ruff>=0.1.0",
-    "pre-commit>=3.6.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "respx>=0.23.1",
+    "mypy>=2.5.0",
+    "types-protobuf>=7.37.0.20261223",
+    # Only for scripts/generate_grpc.sh.
+    "grpcio-tools>=1.80.0",
+    "ruff>=0.17.8",
+    "pre-commit>=4.6.0",
 ]
 
 [project.urls]
@@ -108,7 +118,6 @@ module = [
     "grpc.*",
     "websockets",
     "websockets.*",
-    "sseclient",
     "httpx",
 ]
 ignore_missing_imports = true

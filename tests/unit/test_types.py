@@ -163,7 +163,7 @@ class TestCreateJobParams:
 
     def test_all_params(self) -> None:
         """Test all params."""
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         params = CreateJobParams(
             queue_name="test-queue",
             payload={"key": "value"},
@@ -422,7 +422,8 @@ class TestClaimJobsParams:
             worker_id="worker_1",
         )
         assert params.limit == 1
-        assert params.lease_duration_secs == 30
+        # The server's own default applies.
+        assert params.lease_duration_secs is None
 
     def test_custom_values(self) -> None:
         """Test custom values."""
@@ -1091,7 +1092,7 @@ class TestSerializationModes:
 
     def test_model_dump_json_mode(self) -> None:
         """Test model_dump with mode='json' for datetime serialization."""
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         params = CreateJobParams(
             queue_name="test",
             payload={"key": "value"},

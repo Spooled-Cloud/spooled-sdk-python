@@ -5,6 +5,7 @@ Asynchronous HTTP client using httpx.
 from __future__ import annotations
 
 import asyncio
+import warnings
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any, TypeVar
@@ -13,18 +14,19 @@ from urllib.parse import urlencode
 import httpx
 
 from spooled.config import API_BASE_PATH, ResolvedConfig
-from spooled.errors import NetworkError, TimeoutError, create_error_from_response
+from spooled.errors import NetworkError, TimeoutError
 from spooled.types.common import RateLimitInfo
+from spooled.utils.acks import AckOperation, is_no_verdict
 from spooled.utils.casing import convert_query_params, convert_request, convert_response
 from spooled.utils.circuit_breaker import CircuitBreaker
-from spooled.utils.http import _is_idempotent
+from spooled.utils.http import _body_of, _Call, _error_for, _is_idempotent
 from spooled.utils.retry import with_retry_async
 
 T = TypeVar("T")
 
 # Ids of the clients whose token refresh is running in the current task. It only
 # stops the refresh call's own request from recursing into another refresh; other
-# tasks must still be able to join the single-flight wait (SDKNP-07).
+# tasks must still be able to join the single-flight wait.
 _REFRESHING: ContextVar[frozenset[int]] = ContextVar("spooled_refreshing", default=frozenset())
 
 
@@ -55,6 +57,7 @@ class AsyncHttpClient:
         # the new token and replay.
         self._refresh_lock = asyncio.Lock()
         self._client: httpx.AsyncClient | None = None
+        self._closed = False
         # X-RateLimit-* of the most recent response that carried them (the API
         # sends them on every response).
         self.rate_limit: RateLimitInfo | None = None
@@ -71,6 +74,14 @@ class AsyncHttpClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create the async HTTP client."""
+        if self._closed:
+            self._closed = False
+            warnings.warn(
+                "A closed AsyncSpooledClient was used again. It opened new connections, which "
+                "need another close(). A later version will raise an error here, as the sync client does.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if self._client is None:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
@@ -236,28 +247,11 @@ class AsyncHttpClient:
                     _allow_refresh=False,
                 )
 
-            try:
-                error_body = response.json()
-            except Exception:
-                error_body = None
+            raise _error_for(response)
 
-            request_id = response.headers.get("X-Request-Id")
-            raise create_error_from_response(
-                response.status_code, error_body, request_id, response.headers
-            )
-
-        # Parse response body
-        data: Any
-        content_type = response.headers.get("Content-Type", "")
-        if response.status_code == 204:
-            data = None
-        elif "application/json" in content_type:
-            data = response.json()
-            if not skip_response_conversion:
-                data = convert_response(data)
-        else:
-            # Non-JSON response (e.g., Prometheus metrics)
-            data = response.text
+        data = _body_of(response)
+        if not skip_response_conversion:
+            data = convert_response(data)
 
         if with_headers:
             return data, response.headers
@@ -279,23 +273,19 @@ class AsyncHttpClient:
         skip_retry: bool = False,
         idempotent: bool | None = None,
         with_headers: bool = False,
+        skip_circuit_breaker: bool = False,
+        ack: AckOperation | None = None,
     ) -> Any:
         """Make an HTTP request with retry and circuit breaker.
 
-        ``idempotent`` overrides the method-based guess of whether a replay is
-        safe (see ``HttpClient.request``). ``with_headers=True`` returns
-        ``(body, response headers)``.
+        The options are those of ``HttpClient.request``.
         """
         url = self._build_url(path, params, skip_api_prefix)
 
-        # For async, we handle circuit breaker differently
-        async def execute_with_cb() -> Any:
-            if not self.circuit_breaker.is_allowed():
-                from spooled.errors import CircuitBreakerOpenError
+        call = _Call(self.config, None if skip_circuit_breaker else self.circuit_breaker, ack)
 
-                raise CircuitBreakerOpenError(
-                    f"Circuit breaker is open. Will retry after {self.circuit_breaker.config.timeout}s"
-                )
+        async def execute() -> Any:
+            attempt = call.begin()
             try:
                 result = await self._execute_request(
                     method,
@@ -303,34 +293,38 @@ class AsyncHttpClient:
                     body=body,
                     raw_body=raw_body,
                     headers=headers,
-                    timeout=timeout,
+                    timeout=call.timeout if timeout is None else timeout,
                     skip_request_conversion=skip_request_conversion,
                     skip_response_conversion=skip_response_conversion,
                     with_headers=with_headers,
                 )
-                self.circuit_breaker.record_success()
-                return result
-            except Exception as e:
-                self.circuit_breaker.record_failure(e)
+            except BaseException as e:
+                call.end(attempt, e)
+                if isinstance(e, Exception) and call.is_recorded(e):
+                    return {"success": True}
                 raise
+            call.end(attempt, None)
+            return result
 
-        if skip_retry:
-            return await execute_with_cb()
+        if skip_retry or call.skip_retry:
+            return await execute()
 
         def on_retry(attempt: int, error: Exception, delay: float) -> None:
             if self.config.debug_fn:
                 self.config.debug_fn(
-                    f"Retry attempt {attempt} after {delay:.0f}ms",
+                    f"Retry attempt {attempt} after {delay:.1f}s",
                     {"error": str(error)},
                 )
 
         return await with_retry_async(
-            execute_with_cb,
+            execute,
             self.config.retry,
             on_retry,
             idempotent=(
                 _is_idempotent(method, body, headers) if idempotent is None else idempotent
             ),
+            # Acks and heartbeats: only the API can say what became of the job.
+            also=is_no_verdict if skip_circuit_breaker else None,
         )
 
     async def get(
@@ -344,6 +338,7 @@ class AsyncHttpClient:
         skip_response_conversion: bool = False,
         skip_retry: bool = False,
         with_headers: bool = False,
+        skip_circuit_breaker: bool = False,
     ) -> Any:
         """Make a GET request (``with_headers=True``: ``(body, headers)``)."""
         return await self.request(
@@ -356,6 +351,7 @@ class AsyncHttpClient:
             skip_response_conversion=skip_response_conversion,
             skip_retry=skip_retry,
             with_headers=with_headers,
+            skip_circuit_breaker=skip_circuit_breaker,
         )
 
     async def post(
@@ -371,6 +367,8 @@ class AsyncHttpClient:
         skip_response_conversion: bool = False,
         skip_retry: bool = False,
         idempotent: bool | None = None,
+        skip_circuit_breaker: bool = False,
+        ack: AckOperation | None = None,
     ) -> Any:
         """Make a POST request."""
         return await self.request(
@@ -385,6 +383,8 @@ class AsyncHttpClient:
             skip_response_conversion=skip_response_conversion,
             skip_retry=skip_retry,
             idempotent=idempotent,
+            skip_circuit_breaker=skip_circuit_breaker,
+            ack=ack,
         )
 
     async def put(
@@ -466,6 +466,7 @@ class AsyncHttpClient:
 
     async def close(self) -> None:
         """Close the HTTP client."""
+        self._closed = True
         if self._client is not None:
             await self._client.aclose()
             self._client = None

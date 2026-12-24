@@ -6,10 +6,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel
+from spooled.types.common import ResponseModel
 
 
-class SystemInfo(BaseModel):
+class SystemInfo(ResponseModel):
     """System information."""
 
     version: str
@@ -20,11 +20,12 @@ class SystemInfo(BaseModel):
     environment: str
 
 
-class JobSummaryStats(BaseModel):
+class JobSummaryStats(ResponseModel):
     """Job statistics summary."""
 
     total: int
     pending: int
+    scheduled: int | None = None
     processing: int
     completed_24h: int
     failed_24h: int
@@ -33,7 +34,7 @@ class JobSummaryStats(BaseModel):
     avg_processing_time_ms: float | None = None
 
 
-class QueueSummaryInfo(BaseModel):
+class QueueSummaryInfo(ResponseModel):
     """Queue summary for dashboard."""
 
     name: str
@@ -42,7 +43,7 @@ class QueueSummaryInfo(BaseModel):
     paused: bool
 
 
-class WorkerSummaryInfo(BaseModel):
+class WorkerSummaryInfo(ResponseModel):
     """Worker summary for dashboard."""
 
     total: int
@@ -50,7 +51,7 @@ class WorkerSummaryInfo(BaseModel):
     unhealthy: int
 
 
-class RecentActivity(BaseModel):
+class RecentActivity(ResponseModel):
     """Recent activity metrics."""
 
     jobs_created_1h: int
@@ -58,7 +59,7 @@ class RecentActivity(BaseModel):
     jobs_failed_1h: int
 
 
-class DashboardData(BaseModel):
+class DashboardData(ResponseModel):
     """Full dashboard data."""
 
     system: SystemInfo

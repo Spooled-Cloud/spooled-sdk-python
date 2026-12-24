@@ -30,15 +30,20 @@ with SpooledClient(api_key="sp_live_...") as client:
 client = SpooledClient(
     api_key="sp_live_...",
     grpc_address="grpc.my-company.internal:50051",  # self-hosted gRPC
+    grpc_use_tls=False,                             # or grpc_root_certificates=b"..."
 )
 
 # with_options() derives a client that keeps ALL of this configuration
 # (headers, retry, circuit breaker, user agent, timeouts, URLs) and overrides
 # only what you pass.
 quiet = client.with_options(timeout=5, retry={"max_retries": 0})
+
+# A new api_key or access_token replaces the inherited key and tokens.
+other_tenant = client.with_options(api_key="sp_live_...")
 ```
 
-`client.grpc` dials `grpc_address` (TLS unless the host is local). `client.realtime()`
+`client.grpc` dials `grpc_address` (TLS unless the host is local, or as `grpc_use_tls` says)
+and needs an API key: the gRPC API does not take access tokens. `client.realtime()`
 exchanges the API key for a JWT used **only** by the realtime transport; REST calls
 keep authenticating with the API key.
 
@@ -52,6 +57,10 @@ async with AsyncSpooledClient(api_key="sp_live_...") as client:
     result = await client.jobs.create({...})
 ```
 
+It has the same resources and methods. Two properties give you the synchronous helpers, whose
+calls block: `client.grpc` and the result of `await client.realtime()`. Run their calls with
+`asyncio.to_thread(...)`; for events there are `AsyncWebSocketClient` and `AsyncSSEClient`.
+
 ## Jobs
 
 ### Create Job
@@ -63,7 +72,7 @@ result = client.jobs.create({
     "priority": 5,
     "max_retries": 3,
     "timeout_seconds": 300,
-    "scheduled_at": "2024-01-01T00:00:00Z",  # Optional
+    "scheduled_at": "2027-01-01T00:00:00Z",  # Optional; needs a time zone
     "idempotency_key": "unique-key",  # Optional
     "tags": {"env": "prod"},  # Optional
 })
@@ -138,6 +147,9 @@ for job in claimed.jobs:
     client.jobs.complete(job.id, {"worker_id": "worker-1", "lease_id": job.lease_id, "result": {}})
 ```
 
+`claim` and `heartbeat` take `lease_duration_secs` (5-3600). Without it a claim uses the
+server's default (30 seconds on Spooled Cloud), and a heartbeat keeps the length the lease has.
+
 `lease_id` is required on `complete`, `fail` and `heartbeat` (the API answers 422
 without it) and fences the call to the lease you hold. `SpooledWorker` handles this.
 
@@ -163,7 +175,7 @@ print(result.old_priority, result.new_priority)
 ### Get Statistics
 
 ```python
-stats = client.jobs.get_stats()
+stats = client.jobs.get_stats()            # or get_stats("my-queue")
 print(stats.pending, stats.processing, stats.completed)
 ```
 
@@ -271,8 +283,11 @@ schedules = client.schedules.list({"is_active": True})
 ```python
 schedule = client.schedules.update("sch_xxx", {
     "cron_expression": "0 10 * * *",
+    "is_active": False,
 })
 ```
+
+A schedule keeps its queue: `queue_name` is not sent, with a warning.
 
 ### Pause/Resume Schedule
 
@@ -402,7 +417,10 @@ print(result.success, result.status_code)
 
 ```python
 deliveries = client.webhooks.get_deliveries("wh_xxx")
+failed = client.webhooks.get_deliveries("wh_xxx", {"status": "failed", "limit": 20})
 ```
+
+The API answers with the newest 100 deliveries; `status`, `limit` and `offset` pick from those.
 
 Deliveries are dispatched under a process-wide concurrency cap, so under heavy load they queue rather than all firing at once, and delivery order is not guaranteed.
 
@@ -433,6 +451,27 @@ for entry in client.webhooks.list_inbound_deliveries({
 ```
 
 `job_id` and `status` are `None` for entries recorded before the server started storing them.
+
+## API Keys
+
+```python
+page = client.api_keys.list({"limit": 100, "offset": 0})   # newest first
+for key in page:
+    print(key.id, key.name, key.expires_at)
+print(page.has_more)                                       # another page follows
+```
+
+`webhooks.list_inbound_deliveries()` returns a `Page` with `has_more` too, and
+`admin.list_organizations()` one with `total`.
+
+## Email Login
+
+```python
+client.auth.start_email_login("me@example.com")            # sends a 6-digit code
+result = client.auth.verify_email_login("me@example.com", "123456")
+if result.type == "login":
+    client = SpooledClient(access_token=result.access_token, refresh_token=result.refresh_token)
+```
 
 ## Rate Limits
 
@@ -481,6 +520,10 @@ except SpooledError as e:
 handlers still catch it. Complete/fail/heartbeat acks are retried on network errors,
 timeouts, 5xx and 408; other POSTs (such as `jobs.create`) are only retried on a rate
 limit, or when they carry an idempotency key.
+
+Some errors have a code of the SDK itself: `INVALID_PATH_PARAMETER` (an id that could name
+another endpoint), `REDIRECT` (the server redirects; set `base_url` to the final address) and
+`INVALID_RESPONSE` (the answer is not from the API, for example a login page).
 
 ## Unsupported operations
 

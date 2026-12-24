@@ -8,16 +8,36 @@ and typed event handling.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
-import random
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from urllib.parse import quote
 
+from spooled.realtime._core import (
+    CLOSE_SECONDS,
+    STABLE_CONNECTION_SECONDS,
+    AsyncToken,
+    Connection,
+    Filters,
+    WebSocketLink,
+    backoff,
+    current_token,
+    current_token_async,
+    debug_hook,
+    entered,
+    event_from_frame,
+    filter_id,
+    gave_up_event,
+    is_final,
+    refusal,
+    without_token,
+)
 from spooled.realtime.events import (
     PingCommand,
     RealtimeEvent,
@@ -66,7 +86,7 @@ class SubscriptionFilter:
 
     def to_id(self) -> str:
         """Generate unique ID for this filter."""
-        return json.dumps({"queue": self.queue, "job_id": self.job_id}, sort_keys=True)
+        return filter_id(self)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -76,41 +96,31 @@ class SubscriptionFilter:
 
 @dataclass
 class WebSocketConnectionOptions:
-    """Options for WebSocket connection."""
+    """Options for WebSocket connection.
+
+    ``token`` may be a function that returns one. It is then called before every
+    connection attempt, so that a reconnect does not come with an expired JWT;
+    for :class:`AsyncWebSocketClient` it may be ``async def``.
+    ``max_reconnect_attempts`` is the number of failed attempts in a row after
+    which the client gives up; by default it goes on until ``disconnect()``.
+    That is about a connection that was open once. When the first attempt fails
+    the client stops, unless ``retry_first_connect`` is set.
+    """
 
     ws_url: str
-    token: str
+    token: AsyncToken
     auto_reconnect: bool = True
-    max_reconnect_attempts: int = 10
+    max_reconnect_attempts: int | None = None
     reconnect_delay: float = 1.0  # seconds
     max_reconnect_delay: float = 30.0  # seconds
     command_timeout: float = 10.0  # seconds
     debug: Callable[[str, Any], None] | None = None
+    retry_first_connect: bool = False
 
 
-# A handshake is not a healthy session: the server can accept the upgrade and
-# close at once (Redis subscribe fails, close 1011). That must spend
-# ``max_reconnect_attempts``. The budget resets only after the socket has
-# stayed up this long, the same rule as the Go client.
-STABLE_CONNECTION_SECONDS = 10.0
-
-
-def _mark_socket_open(client: Any) -> None:
-    """Record that the upgrade succeeded, without touching the retry budget.
-
-    Opening the socket is not proof the session works. Resetting the counter
-    here let a server that accepts and immediately closes dial forever,
-    because ``max_reconnect_attempts`` never accumulated.
-    """
-    client._connected_at = time.monotonic()
-
-
-def _reset_budget_if_stable(client: Any) -> None:
-    """Restore the retry budget only after the socket has stayed up."""
-    connected_at = client._connected_at
-    client._connected_at = None
-    if connected_at is not None and time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
-        client._reconnect_attempts = 0
+def _ws_url(options: WebSocketConnectionOptions, token: str) -> str:
+    """Build the WebSocket URL with the token."""
+    return f"{options.ws_url}/api/v1/ws?token={quote(token, safe='')}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -166,27 +176,31 @@ class WebSocketClient:
             )
 
         self._options = options
-        self._debug = options.debug or (lambda msg, data: None)
+        self._debug = debug_hook(options.debug)
 
-        self._ws: Any = None
         self._state = ConnectionState.DISCONNECTED
-        self._reconnect_attempts = 0
-        # When the current socket finished its upgrade. Cleared on disconnect.
-        # A reconnect resets the budget only if this is at least
-        # STABLE_CONNECTION_SECONDS ago.
-        self._connected_at: float | None = None
-        self._reconnect_timer: threading.Timer | None = None
         self._subscriptions: dict[str, SubscriptionFilter] = {}
+        self._filters = Filters(self._subscriptions)
+        self._connection = Connection(
+            open_link=self._open_link,
+            update_filters=self._update_filters,
+            deliver=self._deliver,
+            set_state=lambda state: self._set_state(ConnectionState(state)),
+            gave_up=self._give_up,
+            debug=self._debug,
+            auto_reconnect=options.auto_reconnect,
+            retry_first=options.retry_first_connect,
+            max_attempts=options.max_reconnect_attempts,
+            delay=options.reconnect_delay,
+            max_delay=options.max_reconnect_delay,
+        )
+        # The error that stopped reconnecting for good (e.g. a revoked token).
+        self.last_error: Exception | None = None
 
         # Event handlers
         self._event_handlers: dict[RealtimeEventType, list[Callable[[RealtimeEvent], None]]] = {}
         self._all_events_handlers: list[Callable[[RealtimeEvent], None]] = []
         self._state_change_handlers: list[Callable[[ConnectionState], None]] = []
-
-        # Threading
-        self._receive_thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-        self._lock = threading.Lock()
 
     @property
     def state(self) -> ConnectionState:
@@ -250,35 +264,17 @@ class WebSocketClient:
         """
         Connect to WebSocket server.
 
-        Blocks until connected or raises an exception.
+        Blocks until connected or raises an exception. The client then stays
+        connected until :meth:`disconnect`: it reconnects after every drop. Only a
+        token that the API rejects (401, 403) ends it for good. Then ``last_error``
+        holds the reason and handlers get an ``error`` event.
+
+        When this first attempt fails nothing goes on in the background. With
+        ``retry_first_connect`` the client goes on trying after the exception.
         """
-        if self._state in (ConnectionState.CONNECTED, ConnectionState.CONNECTING):
-            return
-
-        self._set_state(ConnectionState.CONNECTING)
-        ws_url = self._build_ws_url()
-
-        self._debug(f"Connecting to {ws_url}", None)
-
-        try:
-            self._ws = sync_ws.connect(ws_url)
-            self._set_state(ConnectionState.CONNECTED)
-            _mark_socket_open(self)
-            self._stop_event.clear()
-
-            # Start receive thread
-            self._receive_thread = threading.Thread(target=self._receive_loop, daemon=True)
-            self._receive_thread.start()
-
-            # Resubscribe to all subscriptions
-            self._resubscribe_all()
-
-            self._debug("WebSocket connected", None)
-
-        except Exception as e:
-            self._debug(f"WebSocket connection failed: {e}", None)
-            self._set_state(ConnectionState.DISCONNECTED)
-            raise
+        if not self._connection.active:
+            self.last_error = None
+        self._connection.connect()
 
     def connect_async(self) -> None:
         """Connect to WebSocket server in background thread."""
@@ -288,69 +284,58 @@ class WebSocketClient:
                 self.connect()
             except Exception as e:
                 self._debug(f"Background connection failed: {e}", None)
+                if not self._connection.active:
+                    self._give_up(e)
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
 
     def disconnect(self) -> None:
-        """Disconnect from WebSocket server."""
-        # Cancel any pending reconnect
-        if self._reconnect_timer:
-            self._reconnect_timer.cancel()
-            self._reconnect_timer = None
-
-        # Stop receive loop
-        self._stop_event.set()
-
-        # Close WebSocket
-        if self._ws:
-            with contextlib.suppress(Exception):
-                self._ws.close()
-            self._ws = None
-
-        self._set_state(ConnectionState.DISCONNECTED)
-        self._reconnect_attempts = 0
-        self._connected_at = None
-        self._subscriptions.clear()
+        """Disconnect from WebSocket server, stop reconnecting, and drop all subscriptions."""
+        self._connection.disconnect()
+        self._filters.clear()
 
     def subscribe(self, filter: SubscriptionFilter) -> None:
         """
         Subscribe to events matching a filter.
 
+        Several subscriptions add up: an event is delivered when it matches one
+        of them. May be called before :meth:`connect`.
+
         Args:
             filter: Subscription filter (queue and/or job_id)
         """
-        filter_id = filter.to_id()
-
-        if filter_id in self._subscriptions:
+        if not self._filters.add(filter):
             return  # Already subscribed
+        self._update_filters()
 
-        self._subscriptions[filter_id] = filter
-
-        if self._state == ConnectionState.CONNECTED:
-            self._send_command(SubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+    def _update_filters(self) -> None:
+        """Tell the open connection what it does not know yet."""
+        link = self._connection.link
+        if link is not None:
+            link.subscribe()
 
     def unsubscribe(self, filter: SubscriptionFilter) -> None:
         """
         Unsubscribe from events matching a filter.
 
+        After the last one is gone no events arrive until the next
+        :meth:`subscribe`.
+
         Args:
             filter: Subscription filter to remove
         """
-        filter_id = filter.to_id()
-
-        if filter_id not in self._subscriptions:
+        if not self._filters.remove(filter):
             return  # Not subscribed
-
-        del self._subscriptions[filter_id]
-
-        if self._state == ConnectionState.CONNECTED:
-            self._send_command(UnsubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+        link = self._connection.link
+        if link is not None:
+            link.unsubscribe(filter)
 
     def ping(self) -> None:
         """Send ping to keep connection alive."""
-        if self._ws:
-            self._send_command(PingCommand())
+        link = self._connection.link
+        if link is not None:
+            link.send(PingCommand())
 
     # ─────────────────────────────────────────────────────────────────────────
     # Private methods
@@ -358,143 +343,63 @@ class WebSocketClient:
 
     def _build_ws_url(self) -> str:
         """Build WebSocket URL with token."""
-        return f"{self._options.ws_url}/api/v1/ws?token={self._options.token}"
+        return _ws_url(self._options, current_token(self._options.token))
+
+    def _open_link(self) -> WebSocketLink:
+        """Open one connection and tell the server what is subscribed to."""
+        url = self._build_ws_url()
+        self._debug(f"Connecting to {without_token(url)}", None)
+        try:
+            ws = entered(sync_ws.connect(url, close_timeout=CLOSE_SECONDS))
+        except Exception as e:
+            self._debug(f"WebSocket connection failed: {e}", None)
+            error = refusal(e)
+            if error is e:
+                raise
+            raise error from e
+        link = WebSocketLink(ws, self._filters)
+        try:
+            link.subscribe()
+        except Exception:
+            link.close()
+            raise
+        return link
 
     def _set_state(self, state: ConnectionState) -> None:
         """Update connection state and notify handlers."""
         if self._state != state:
             self._state = state
-            for handler in self._state_change_handlers:
+            for handler in list(self._state_change_handlers):
                 with contextlib.suppress(Exception):
                     handler(state)
 
-    def _receive_loop(self) -> None:
-        """Receive messages from WebSocket."""
-        while not self._stop_event.is_set() and self._ws:
-            try:
-                message = self._ws.recv(timeout=1.0)
-                self._handle_message(message)
-            except TimeoutError:
-                continue
-            except Exception as e:
-                if not self._stop_event.is_set():
-                    self._debug(f"WebSocket receive error: {e}", None)
-                    self._handle_disconnect()
-                break
+    def _give_up(self, error: Exception) -> None:
+        """Reconnecting has stopped for good. There is no caller to raise to."""
+        self.last_error = error
+        self._debug(f"Gave up: {error}", None)
+        _emit(gave_up_event(error), self._event_handlers, self._all_events_handlers)
 
     def _handle_message(self, message: str) -> None:
         """Handle incoming WebSocket message."""
-        try:
-            data = json.loads(message)
-            if not isinstance(data, dict):
-                return
+        event = event_from_frame(message)
+        if event is not None:
+            self._deliver(event)
 
-            # The backend serializes events adjacently-tagged as
-            # {"type": "<PascalCaseVariant>", "data": {...}} and does not send
-            # command acks, so every message is treated as an event.
-            msg_type = data.get("type", "")
-            event_data = data.get("data", {})
-            event = RealtimeEvent.from_server_event(
-                msg_type, event_data, timestamp=data.get("timestamp")
-            )
-            if event is None:
-                # Unrecognized server event type; drop it rather than misroute.
-                self._debug(f"Ignoring unknown event type: {msg_type}", event_data)
-                return
+    def _deliver(self, event: RealtimeEvent) -> None:
+        """Hand an event to the handlers if somebody asked for it."""
+        if self._filters.match(event):
+            self._debug(f"Received event: {event.type}", event.data)
+            _emit(event, self._event_handlers, self._all_events_handlers)
 
-            self._debug(f"Received event: {event.type}", event_data)
 
-            # Emit to specific handlers
-            handlers = self._event_handlers.get(event.type, [])
-            for handler in handlers:
-                with contextlib.suppress(Exception):
-                    handler(event)
-
-            # Emit to all-events handlers
-            for handler in self._all_events_handlers:
-                with contextlib.suppress(Exception):
-                    handler(event)
-
-        except json.JSONDecodeError:
-            self._debug(f"Failed to parse message: {message}", None)
-
-    def _handle_disconnect(self) -> None:
-        """Handle WebSocket disconnection."""
-        self._ws = None
-        _reset_budget_if_stable(self)
-
-        if (
-            self._options.auto_reconnect
-            and self._reconnect_attempts < self._options.max_reconnect_attempts
-        ):
-            self._schedule_reconnect()
-        else:
-            self._set_state(ConnectionState.DISCONNECTED)
-
-    def _schedule_reconnect(self) -> None:
-        """Schedule a reconnection attempt."""
-        self._set_state(ConnectionState.RECONNECTING)
-        self._reconnect_attempts += 1
-
-        # Calculate delay with exponential backoff and jitter
-        delay = min(
-            self._options.reconnect_delay * (2 ** (self._reconnect_attempts - 1)),
-            self._options.max_reconnect_delay,
-        )
-        # Add jitter (up to 25%)
-        jitter = delay * 0.25 * random.random()
-        delay += jitter
-
-        self._debug(
-            f"Scheduling reconnect attempt {self._reconnect_attempts} in {delay:.1f}s",
-            None,
-        )
-
-        def do_reconnect() -> None:
-            try:
-                self._ws = sync_ws.connect(self._build_ws_url())
-                self._set_state(ConnectionState.CONNECTED)
-                _mark_socket_open(self)
-
-                # Restart receive loop
-                self._stop_event.clear()
-                self._receive_thread = threading.Thread(target=self._receive_loop, daemon=True)
-                self._receive_thread.start()
-
-                # Resubscribe
-                self._resubscribe_all()
-
-                self._debug("Reconnected successfully", None)
-
-            except Exception as e:
-                self._debug(f"Reconnect failed: {e}", None)
-                self._handle_disconnect()
-
-        self._reconnect_timer = threading.Timer(delay, do_reconnect)
-        self._reconnect_timer.daemon = True
-        self._reconnect_timer.start()
-
-    def _resubscribe_all(self) -> None:
-        """Resubscribe to all subscriptions after reconnect."""
-        for filter in self._subscriptions.values():
-            try:
-                self._send_command(SubscribeCommand(queue=filter.queue, job_id=filter.job_id))
-            except Exception as e:
-                self._debug(f"Failed to resubscribe: {e}", filter)
-
-    def _send_command(self, command: SubscribeCommand | UnsubscribeCommand | PingCommand) -> None:
-        """Send a command to the server.
-
-        The backend acknowledges neither subscribe/unsubscribe nor ping with a
-        dedicated response frame, so this fires the command and returns
-        immediately instead of blocking on an ack that never arrives (which
-        previously made ``subscribe()`` hang for ``command_timeout`` seconds and
-        then raise ``TimeoutError``).
-        """
-        if not self._ws or self._state != ConnectionState.CONNECTED:
-            raise RuntimeError("WebSocket not connected")
-
-        self._ws.send(json.dumps(command.to_dict()))
+def _emit(
+    event: RealtimeEvent,
+    handlers: dict[RealtimeEventType, list[Callable[[RealtimeEvent], None]]],
+    all_handlers: list[Callable[[RealtimeEvent], None]],
+) -> None:
+    for handler in [*handlers.get(event.type, []), *all_handlers]:
+        with contextlib.suppress(Exception):
+            handler(event)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -533,13 +438,20 @@ class AsyncWebSocketClient:
             )
 
         self._options = options
-        self._debug = options.debug or (lambda msg, data: None)
+        self._debug = debug_hook(options.debug)
 
         self._ws: Any = None
+        # Every connection that may still be open: a second events() opens its own.
+        self._open_sockets: set[Any] = set()
+        self._closing: asyncio.Future[Any] | None = None
         self._state = ConnectionState.DISCONNECTED
-        self._reconnect_attempts = 0
-        self._connected_at: float | None = None
         self._subscriptions: dict[str, SubscriptionFilter] = {}
+        self._filters = Filters(self._subscriptions)
+        # Set by disconnect(). Every connect() starts with a new one, so that
+        # nothing of an old session can go on in a new one.
+        self._closed = asyncio.Event()
+        # The session (its ``_closed``) that has been connected at least once.
+        self._opened: asyncio.Event | None = None
 
         # Event handlers
         self._event_handlers: dict[RealtimeEventType, list[Callable[[RealtimeEvent], None]]] = {}
@@ -556,7 +468,11 @@ class AsyncWebSocketClient:
         event_type: RealtimeEventType,
         handler: Callable[[RealtimeEvent], None] | None = None,
     ) -> Callable[..., Any]:
-        """Register event handler (decorator)."""
+        """Register event handler (decorator).
+
+        Handlers run while :meth:`events` is iterated, which is what reads from the
+        connection.
+        """
 
         def decorator(fn: Callable[[RealtimeEvent], None]) -> Callable[[RealtimeEvent], None]:
             if event_type not in self._event_handlers:
@@ -570,7 +486,7 @@ class AsyncWebSocketClient:
         return decorator
 
     def on_event(self, handler: Callable[[RealtimeEvent], None]) -> Callable[[], None]:
-        """Add a listener for all events."""
+        """Add a listener for all events; it runs while :meth:`events` is iterated."""
         self._all_events_handlers.append(handler)
         return lambda: self._all_events_handlers.remove(handler)
 
@@ -589,65 +505,73 @@ class AsyncWebSocketClient:
         return decorator
 
     async def connect(self) -> None:
-        """Connect to WebSocket server."""
+        """Connect to WebSocket server; raises when that fails.
+
+        :meth:`events` reconnects after a drop.
+        """
         if self._state in (ConnectionState.CONNECTED, ConnectionState.CONNECTING):
             return
-
+        if self._closed.is_set():
+            self._closed = asyncio.Event()
         self._set_state(ConnectionState.CONNECTING)
-        ws_url = self._build_ws_url()
-
-        self._debug(f"Connecting to {ws_url}", None)
-
         try:
-            self._ws = await websockets.connect(ws_url)
-            self._set_state(ConnectionState.CONNECTED)
-            _mark_socket_open(self)
-
-            # Resubscribe to all subscriptions
-            await self._resubscribe_all()
-
-            self._debug("WebSocket connected", None)
-
-        except Exception as e:
-            self._debug(f"WebSocket connection failed: {e}", None)
+            await self._open(self._closed)
+        except BaseException:
             self._set_state(ConnectionState.DISCONNECTED)
             raise
 
-    async def disconnect(self) -> None:
-        """Disconnect from WebSocket server."""
-        if self._ws:
+    async def _open(self, closed: asyncio.Event) -> None:
+        """Open one connection and tell the server what is subscribed to."""
+        url = _ws_url(self._options, await current_token_async(self._options.token))
+        self._debug(f"Connecting to {without_token(url)}", None)
+        try:
+            ws = await websockets.connect(url, close_timeout=CLOSE_SECONDS)
+        except Exception as e:
+            self._debug(f"WebSocket connection failed: {e}", None)
+            error = refusal(e)
+            if error is e:
+                raise
+            raise error from e
+        if closed.is_set():  # disconnect() came first
             with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
+                await ws.close()
+            raise ConnectionAbortedError("disconnect() was called while connecting")
+        self._ws = ws
+        self._open_sockets.add(ws)
+        self._set_state(ConnectionState.CONNECTED)
+        await self._resubscribe_all()
+        self._debug("WebSocket connected", None)
 
+    async def disconnect(self) -> None:
+        """Disconnect from WebSocket server; :meth:`events` ends."""
+        self._closed.set()
+        sockets = self._open_sockets | ({self._ws} - {None})
+        self._ws, self._open_sockets = None, set()
         self._set_state(ConnectionState.DISCONNECTED)
-        self._reconnect_attempts = 0
-        self._connected_at = None
-        self._subscriptions.clear()
+        self._filters.clear()
+        if sockets:
+            # Versions of ``websockets`` before 14 take several times ``close_timeout``
+            # and cannot be cancelled. The rest of the closing goes on by itself.
+            closings = (ws.close() for ws in sockets)
+            self._closing = asyncio.gather(*closings, return_exceptions=True)
+            self._closing.add_done_callback(lambda task: task.cancelled() or task.exception())
+            await asyncio.wait({self._closing}, timeout=CLOSE_SECONDS)
 
     async def subscribe(self, filter: SubscriptionFilter) -> None:
-        """Subscribe to events matching a filter."""
-        filter_id = filter.to_id()
-
-        if filter_id in self._subscriptions:
-            return
-
-        self._subscriptions[filter_id] = filter
-
-        if self._state == ConnectionState.CONNECTED:
+        """Subscribe to events matching a filter (also before :meth:`connect`)."""
+        if self._filters.add(filter) and self._state == ConnectionState.CONNECTED:
             await self._send_command(SubscribeCommand(queue=filter.queue, job_id=filter.job_id))
 
     async def unsubscribe(self, filter: SubscriptionFilter) -> None:
-        """Unsubscribe from events matching a filter."""
-        filter_id = filter.to_id()
+        """Unsubscribe from events matching a filter.
 
-        if filter_id not in self._subscriptions:
+        After the last one is gone no events arrive until the next :meth:`subscribe`.
+        """
+        if not self._filters.remove(filter) or self._state != ConnectionState.CONNECTED:
             return
-
-        del self._subscriptions[filter_id]
-
-        if self._state == ConnectionState.CONNECTED:
-            await self._send_command(UnsubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+        await self._send_command(UnsubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+        for other in self._filters.lost_with(filter):
+            await self._send_command(SubscribeCommand(queue=other.queue, job_id=other.job_id))
 
     async def ping(self) -> None:
         """Send ping to keep connection alive."""
@@ -658,80 +582,83 @@ class AsyncWebSocketClient:
         """
         Async generator that yields events.
 
-        Automatically handles reconnection if auto_reconnect is enabled.
+        It connects first when that has not happened, and raises when that fails.
+        From then on, with ``auto_reconnect``, it goes on over every drop, also when
+        the server closes the connection in an orderly way (it does so once an
+        hour), until :meth:`disconnect`. With ``retry_first_connect`` it goes on
+        trying after a failed first attempt, too.
+
+        Raises the reason when the API rejects the token (401, 403), or when
+        ``max_reconnect_attempts`` attempts in a row have failed.
 
         Example:
             >>> async for event in ws.events():
             ...     print(f"Event: {event.type}")
         """
-        if not self._ws:
-            raise RuntimeError("WebSocket not connected")
+        if self._closed.is_set() and self._ws is None:
+            self._closed = asyncio.Event()
+        closed = self._closed
+        limit = self._options.max_reconnect_attempts if self._options.auto_reconnect else 0
+        failures = 0
 
-        while True:
-            try:
-                async for message in self._ws:
-                    event = self._parse_message(message)
-                    if event:
-                        # Call handlers
-                        handlers = self._event_handlers.get(event.type, [])
-                        for handler in handlers:
-                            with contextlib.suppress(Exception):
-                                handler(event)
-
-                        for handler in self._all_events_handlers:
-                            with contextlib.suppress(Exception):
-                                handler(event)
-
-                        yield event
-
-                # Stream ended normally
-                break
-
-            except Exception as e:
-                self._debug(f"WebSocket error: {e}", None)
+        while not closed.is_set():
+            error: Exception | None = None
+            ws = self._ws
+            if ws is None:
+                try:
+                    await self._open(closed)
+                    continue
+                except Exception as e:
+                    error = e
+            else:
+                self._opened = closed
+                connected_at = time.monotonic()
+                is_healthy = False
+                try:
+                    async for message in ws:
+                        event = event_from_frame(message)
+                        if event is None:
+                            continue
+                        is_healthy = is_healthy or event.type != "error"
+                        if self._filters.match(event):
+                            _emit(event, self._event_handlers, self._all_events_handlers)
+                            yield event
+                        if closed.is_set():
+                            return
+                except Exception as e:
+                    error = e
                 # A socket that stayed up starts a fresh budget. One the server
-                # accepted and closed at once does not: the counter keeps growing
-                # until max_reconnect_attempts.
-                _reset_budget_if_stable(self)
+                # accepted and closed at once does not.
+                if is_healthy or time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
+                    failures = 0
+                if self._ws is ws:
+                    self._ws = None
+                # A RuntimeError: another events() reads from it, so it stays open.
+                if not isinstance(error, RuntimeError):
+                    self._open_sockets.discard(ws)
 
-                if not self._options.auto_reconnect:
-                    self._set_state(ConnectionState.DISCONNECTED)
-                    raise
+            if closed.is_set():
+                return
+            failures += 1
+            self._debug(f"WebSocket error: {error or 'closed by the server'}", None)
+            may_go_on = self._opened is closed or self._options.retry_first_connect
+            if (
+                not may_go_on
+                or (limit is not None and failures > limit)
+                or (error is not None and is_final(error))
+            ):
+                self._set_state(ConnectionState.DISCONNECTED)
+                if error is None:
+                    return  # an orderly end, and no attempt is left
+                raise error
 
-                if self._reconnect_attempts >= self._options.max_reconnect_attempts:
-                    self._set_state(ConnectionState.DISCONNECTED)
-                    raise
-
-                # Try to reconnect
-                await self._do_reconnect()
-
-    async def _do_reconnect(self) -> None:
-        """Attempt to reconnect."""
-        import asyncio
-
-        self._set_state(ConnectionState.RECONNECTING)
-        self._reconnect_attempts += 1
-
-        # Calculate delay with exponential backoff
-        delay = min(
-            self._options.reconnect_delay * (2 ** (self._reconnect_attempts - 1)),
-            self._options.max_reconnect_delay,
-        )
-        delay += delay * 0.25 * random.random()
-
-        self._debug(f"Reconnecting in {delay:.1f}s (attempt {self._reconnect_attempts})", None)
-
-        await asyncio.sleep(delay)
-
-        try:
-            self._ws = await websockets.connect(self._build_ws_url())
-            self._set_state(ConnectionState.CONNECTED)
-            _mark_socket_open(self)
-            await self._resubscribe_all()
-            self._debug("Reconnected successfully", None)
-        except Exception as e:
-            self._debug(f"Reconnect failed: {e}", None)
-            raise
+            self._set_state(ConnectionState.RECONNECTING)
+            delay = backoff(
+                failures, self._options.reconnect_delay, self._options.max_reconnect_delay
+            )
+            self._debug(f"Reconnecting in {delay:.1f}s (attempt {failures})", None)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(closed.wait(), delay)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Private methods
@@ -739,7 +666,7 @@ class AsyncWebSocketClient:
 
     def _build_ws_url(self) -> str:
         """Build WebSocket URL with token."""
-        return f"{self._options.ws_url}/api/v1/ws?token={self._options.token}"
+        return _ws_url(self._options, current_token(self._options.token))
 
     def _set_state(self, state: ConnectionState) -> None:
         """Update connection state and notify handlers."""
@@ -748,20 +675,6 @@ class AsyncWebSocketClient:
             for handler in self._state_change_handlers:
                 with contextlib.suppress(Exception):
                     handler(state)
-
-    def _parse_message(self, message: str) -> RealtimeEvent | None:
-        """Parse WebSocket message to event."""
-        try:
-            data = json.loads(message)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(data, dict):
-            return None
-        msg_type = data.get("type", "")
-        event_data = data.get("data", {})
-        return RealtimeEvent.from_server_event(
-            msg_type, event_data, timestamp=data.get("timestamp")
-        )
 
     async def _send_command(
         self, command: SubscribeCommand | UnsubscribeCommand | PingCommand
@@ -777,14 +690,19 @@ class AsyncWebSocketClient:
 
     async def _resubscribe_all(self) -> None:
         """Resubscribe to all subscriptions after reconnect."""
-        for filter in self._subscriptions.values():
+        for filter in list(self._subscriptions.values()):
             try:
                 await self._send_command(SubscribeCommand(queue=filter.queue, job_id=filter.job_id))
             except Exception as e:
                 self._debug(f"Failed to resubscribe: {e}", filter)
 
     async def __aenter__(self) -> AsyncWebSocketClient:
-        await self.connect()
+        try:
+            await self.connect()
+        except Exception as e:
+            if not self._options.retry_first_connect or is_final(e):
+                raise
+            # events() goes on trying.
         return self
 
     async def __aexit__(self, *args: Any) -> None:

@@ -17,7 +17,6 @@ from typing import Any
 import httpx
 import pytest
 
-import spooled.realtime.sse as sse_module
 from spooled.errors import AuthenticationError, AuthorizationError, ServerError, SpooledError
 from spooled.realtime.sse import SSE_TIMEOUT, AsyncSSEClient, SSEClient, SSEConnectionState
 from spooled.realtime.unified import (
@@ -26,9 +25,6 @@ from spooled.realtime.unified import (
     SpooledRealtimeOptions,
     SubscriptionFilter,
 )
-
-if sse_module.sseclient is None:  # pragma: no cover - optional extra
-    pytest.skip("sseclient-py not installed", allow_module_level=True)
 
 BASE = "https://api.example.test"
 

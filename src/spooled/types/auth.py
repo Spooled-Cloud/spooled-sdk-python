@@ -9,6 +9,8 @@ from typing import Any
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
+from spooled.types.common import ResponseModel
+
 
 class LoginParams(BaseModel):
     """Parameters for login."""
@@ -18,7 +20,7 @@ class LoginParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class LoginResponse(BaseModel):
+class LoginResponse(ResponseModel):
     """Response from login."""
 
     access_token: str
@@ -36,7 +38,7 @@ class RefreshParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class RefreshResponse(BaseModel):
+class RefreshResponse(ResponseModel):
     """Response from token refresh."""
 
     access_token: str
@@ -44,7 +46,7 @@ class RefreshResponse(BaseModel):
     expires_in: int  # seconds
 
 
-class MeOrganization(BaseModel):
+class MeOrganization(ResponseModel):
     """Organization nested on GET /auth/me (`CurrentUserResponse.organization`)."""
 
     id: str
@@ -54,7 +56,7 @@ class MeOrganization(BaseModel):
     billing_email: str | None = None
 
 
-class MeResponse(BaseModel):
+class MeResponse(ResponseModel):
     """Response from /auth/me endpoint.
 
     The API also sends nested ``organization`` (id/name/slug/plan_tier/
@@ -77,7 +79,7 @@ class ValidateParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class ValidateResponse(BaseModel):
+class ValidateResponse(ResponseModel):
     """POST /auth/validate — `{ valid, error?, claims? }`.
 
     Claims carry `org_id`, `api_key_id`, `queues`, `exp`. The API never sends
@@ -117,7 +119,7 @@ class ValidateResponse(BaseModel):
         return data
 
 
-class StartEmailLoginResponse(BaseModel):
+class StartEmailLoginResponse(ResponseModel):
     """Response from POST /auth/email/start."""
 
     model_config = ConfigDict(populate_by_name=True)
@@ -130,7 +132,26 @@ class StartEmailLoginResponse(BaseModel):
     expires_in: int | None = None
 
 
-class CheckEmailResponse(BaseModel):
+class VerifyEmailLoginResponse(ResponseModel):
+    """Response from POST /auth/email/verify.
+
+    ``type`` is ``login`` for an address with an account, with the tokens to use
+    (``SpooledClient(access_token=..., refresh_token=...)``), or ``signup`` for a
+    new one, with the ``signup_token`` that completes a registration.
+    """
+
+    type: str
+    access_token: str | None = None
+    refresh_token: str | None = None
+    token_type: str | None = None
+    expires_in: int | None = None
+    refresh_expires_in: int | None = None
+    signup_token: str | None = None
+    email: str | None = None
+    unverified_org_exists: bool | None = None
+
+
+class CheckEmailResponse(ResponseModel):
     """Response from GET /auth/check-email.
 
     Since backend 0.1.130, ``exists`` is always ``False`` and ``available``

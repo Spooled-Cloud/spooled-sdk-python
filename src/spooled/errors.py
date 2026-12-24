@@ -4,6 +4,8 @@ Custom exception classes for Spooled SDK.
 
 from __future__ import annotations
 
+import contextlib
+import math
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -16,6 +18,9 @@ ErrorDetails = dict[str, Any] | list[Any] | None
 
 class SpooledError(Exception):
     """Base error class for all Spooled SDK errors."""
+
+    # Whether the API itself gave the answer; None when nobody has looked.
+    _from_api: bool | None = None
 
     def __init__(
         self,
@@ -36,10 +41,11 @@ class SpooledError(Exception):
     def is_retryable(self) -> bool:
         """Check if this error is retryable.
 
-        Only 408 is retryable among the plain 4xx codes (the server never saw a
-        complete request); subclasses widen this for 429, 5xx, network errors.
+        Among the plain 4xx codes that is 408 (the server never saw a complete
+        request) and a 404 that does not come from the API: a proxy has no route
+        while the API restarts. Subclasses widen this for 429, 5xx, network errors.
         """
-        return self.status_code == 408
+        return self.status_code == 408 or (self.status_code == 404 and is_foreign_answer(self))
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.code}: {self.message})"
@@ -123,6 +129,29 @@ class ConflictError(SpooledError):
             details=details,
             request_id=request_id,
         )
+
+
+def is_foreign_answer(error: BaseException) -> bool:
+    """Whether something between the client and the API gave the answer.
+
+    A proxy answers while the API restarts, a firewall or a login page in place of
+    it. That is an outage: it says nothing about a job, a stream or an id.
+    """
+    if not isinstance(error, SpooledError) or error.status_code <= 0:
+        return False
+    if error._from_api is None:
+        return error.code in ("unknown_error", "INVALID_RESPONSE", "REDIRECT")
+    return not error._from_api
+
+
+def is_api_answer(body: Any, headers: Mapping[str, str] | None) -> bool:
+    """Whether an answer comes from the API: it names the API's version, or it is an
+    error with a text ``code`` and a text ``message``."""
+    return _header_get(headers, "X-Api-Version") is not None or (
+        isinstance(body, dict)
+        and isinstance(body.get("code"), str)
+        and isinstance(body.get("message"), str)
+    )
 
 
 def is_lease_expired(error: BaseException) -> bool:
@@ -214,6 +243,8 @@ class RateLimitError(SpooledError):
             request_id=request_id,
         )
         self.retry_after = retry_after
+        # False while ``retry_after`` is only the default, not the server's word.
+        self.retry_after_sent = False
         self.limit = limit
         self.remaining = remaining
         self.reset = reset
@@ -267,7 +298,10 @@ class QuotaExceededError(RateLimitError):
 
 
 class ServerError(SpooledError):
-    """5xx - Server error."""
+    """5xx - Server error.
+
+    ``retry_after`` is the server's ``Retry-After`` in seconds, when it sent one.
+    """
 
     def __init__(
         self,
@@ -277,6 +311,7 @@ class ServerError(SpooledError):
         code: str = "server_error",
         details: ErrorDetails = None,
         request_id: str | None = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -285,6 +320,7 @@ class ServerError(SpooledError):
             details=details,
             request_id=request_id,
         )
+        self.retry_after = retry_after
 
     def is_retryable(self) -> bool:
         return True
@@ -390,8 +426,10 @@ def _parse_retry_after(value: str | None) -> int | None:
         return None
     # Numeric form: delta-seconds.
     try:
-        return max(0, int(float(value)))
-    except (TypeError, ValueError):
+        return max(0, math.ceil(float(value)))
+    except OverflowError:  # "inf"
+        return None
+    except ValueError:
         pass
     # HTTP-date form.
     try:
@@ -403,7 +441,7 @@ def _parse_retry_after(value: str | None) -> int | None:
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=timezone.utc)
     delta = (retry_at - datetime.now(timezone.utc)).total_seconds()
-    return max(0, int(delta))
+    return max(0, math.ceil(delta))
 
 
 def _parse_int_header(value: str | None) -> int | None:
@@ -440,9 +478,23 @@ def create_error_from_response(
     headers: Mapping[str, str] | None = None,
 ) -> SpooledError:
     """Create appropriate error from HTTP response."""
+    error = _typed_error(status_code, body, request_id, headers)
+    error._from_api = is_api_answer(body, headers)
+    return error
+
+
+def _typed_error(
+    status_code: int,
+    body: Any,
+    request_id: str | None,
+    headers: Mapping[str, str] | None,
+) -> SpooledError:
     if isinstance(body, dict):
-        code = body.get("code", "unknown_error")
-        message = body.get("message", "Unknown error")
+        # Always text from the API. Others may send a number.
+        code = body.get("code")
+        code = code if isinstance(code, str) and code else "unknown_error"
+        message = body.get("message")
+        message = message if isinstance(message, str) else "Unknown error"
         details = body.get("details")
     elif isinstance(body, str) and body:
         # Proxies sometimes JSON-encode a bare string as the error body.
@@ -491,7 +543,7 @@ def create_error_from_response(
         error_class = error_classes[status_code]
         if error_class == RateLimitError:
             # Honor the server's rate-limit signalling instead of the default
-            # backoff so retries wait exactly as long as the server asked.
+            # backoff so retries wait as long as the server asked.
             rate_kwargs: dict[str, Any] = {}
             retry_after = _parse_retry_after(_header_get(headers, "Retry-After"))
             if retry_after is not None:
@@ -504,17 +556,20 @@ def create_error_from_response(
                 rate_kwargs["remaining"] = remaining
             reset_epoch = _parse_int_header(_header_get(headers, "X-RateLimit-Reset"))
             if reset_epoch is not None:
-                rate_kwargs["reset"] = datetime.fromtimestamp(reset_epoch, tz=timezone.utc)
+                with contextlib.suppress(OverflowError, OSError, ValueError):
+                    rate_kwargs["reset"] = datetime.fromtimestamp(reset_epoch, tz=timezone.utc)
             scope = _header_get(headers, "X-RateLimit-Scope")
             if scope:
                 rate_kwargs["scope"] = scope.strip()
-            return RateLimitError(
+            error = RateLimitError(
                 message,
                 code=code,
                 details=details,
                 request_id=request_id,
                 **rate_kwargs,
             )
+            error.retry_after_sent = retry_after is not None
+            return error
         return error_class(
             message,
             code=code,
@@ -529,6 +584,7 @@ def create_error_from_response(
             code=code,
             details=details,
             request_id=request_id,
+            retry_after=_parse_retry_after(_header_get(headers, "Retry-After")),
         )
 
     return SpooledError(

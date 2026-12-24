@@ -9,6 +9,7 @@ Note: Requires the 'grpc' extra: pip install "spooled[grpc]"
 
 from __future__ import annotations
 
+import logging
 import queue
 import re
 from collections.abc import Callable, Generator, Iterator
@@ -16,8 +17,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from google.protobuf import struct_pb2, timestamp_pb2
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+try:
+    from google.protobuf import struct_pb2, timestamp_pb2
+except ImportError as error:
+    raise ImportError(
+        'gRPC packages required. Install with: pip install "spooled[grpc]"'
+    ) from error
 
 from spooled._version import __version__
 from spooled.errors import (
@@ -33,6 +40,10 @@ from spooled.errors import (
     TimeoutError,
     ValidationError,
 )
+from spooled.types.common import require_time_zone
+from spooled.types.jobs import coerce_fail_error
+
+logger = logging.getLogger(__name__)
 
 # Plan caps ("Daily job limit reached", "queues limit reached (1/1)") share
 # gRPC RESOURCE_EXHAUSTED with per-second rate limits. A quota does not clear
@@ -153,7 +164,7 @@ class GrpcFailRequest(BaseModel):
 
     job_id: str
     worker_id: str
-    error: str = Field(..., min_length=1, max_length=2048)
+    error: str = Field(..., min_length=1)
     # ``retry`` defaults to True (honouring max_retries); the server reads a false
     # value as "dead-letter now", so only pass False to give up on the job.
     # ``None`` leaves the proto3 ``optional`` field unset, which the server
@@ -163,6 +174,11 @@ class GrpcFailRequest(BaseModel):
     lease_id: str
 
     model_config = {"extra": "forbid"}
+
+    @field_validator("error")
+    @classmethod
+    def fit_error(cls, value: str) -> str:
+        return coerce_fail_error(value)
 
 
 class GrpcFailResponse(BaseModel):
@@ -178,7 +194,8 @@ class GrpcRenewLeaseRequest(BaseModel):
 
     job_id: str
     worker_id: str
-    extension_secs: int = Field(default=30, ge=5, le=3600)
+    # Omitted, the job keeps the length its lease has.
+    extension_secs: int | None = Field(default=None, ge=5, le=3600)
     # Required by the server (INVALID_ARGUMENT otherwise); see GrpcCompleteRequest.
     lease_id: str
 
@@ -552,9 +569,11 @@ class JobStream:
                 mapped = _map_grpc_error(e, self._timeout_seconds)
                 if self._options.on_error:
                     self._options.on_error(mapped)
+                self._end()
                 raise mapped from e
             if self._options.on_error:
                 self._options.on_error(e)
+            self._end()
             raise
 
     def cancel(self) -> None:
@@ -618,6 +637,7 @@ class ProcessJobsStream:
         self._response_iterator: Any = None
         self._stream: Any = None
         self._ended = False
+        self._server_ended = False
         self._cancelled = False
         self._started = False
 
@@ -647,7 +667,18 @@ class ProcessJobsStream:
         self._started = True
 
     def send(self, request: ProcessRequest) -> None:
-        """Send a request to the server."""
+        """Send a request to the server.
+
+        Once the server has ended the stream a request cannot leave any more. That
+        is logged as a warning; :meth:`receive` ends or raises the reason.
+        """
+        if self._server_ended:
+            logger.warning(
+                "A request was not sent, because the server has ended the stream. A job of this "
+                "stream runs again when its lease ends"
+            )
+            return
+
         from spooled.grpc.stubs import (
             CompleteRequest,
             DequeueRequest,
@@ -692,7 +723,8 @@ class ProcessJobsStream:
             renew_req = RenewLeaseRequest(
                 job_id=request.renew_lease.job_id,
                 worker_id=request.renew_lease.worker_id,
-                extension_secs=request.renew_lease.extension_secs,
+                # Left unset (0), the server decides.
+                extension_secs=request.renew_lease.extension_secs or 0,
                 lease_id=request.renew_lease.lease_id,
             )
             proto_req.renew_lease.CopyFrom(renew_req)
@@ -731,7 +763,9 @@ class ProcessJobsStream:
 
                 yield response
 
+            self._finish()
         except Exception as e:
+            self._finish()
             if grpc is not None and isinstance(e, grpc.RpcError):
                 # cancel() ends the response stream with CANCELLED. The caller
                 # asked for that, so the generator just finishes.
@@ -747,6 +781,11 @@ class ProcessJobsStream:
         finally:
             if self._options.on_end:
                 self._options.on_end()
+
+    def _finish(self) -> None:
+        """The server is done: release the thread that waits for the next request."""
+        self._server_ended = True
+        self.end()
 
     def end(self) -> None:
         """Signal that no more requests will be sent."""
@@ -796,6 +835,7 @@ class GrpcQueueService:
         timeout_seconds: int | None = None,
         idempotency_key: str | None = None,
         tags: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
     ) -> GrpcEnqueueResponse:
         """
         Enqueue a job via gRPC.
@@ -808,6 +848,7 @@ class GrpcQueueService:
             timeout_seconds: Job timeout in seconds
             idempotency_key: Optional idempotency key
             tags: Optional job tags
+            scheduled_at: When to run the job, with a time zone
 
         Returns:
             GrpcEnqueueResponse with job_id and created flag
@@ -827,6 +868,8 @@ class GrpcQueueService:
 
         if tags:
             request.tags.update(tags)
+        if scheduled_at is not None:
+            request.scheduled_at.FromDatetime(require_time_zone(scheduled_at))
 
         response = _call_unary(self._stub.Enqueue, request, self._metadata, self._timeout_seconds)
         return GrpcEnqueueResponse(job_id=response.job_id, created=response.created)
@@ -941,7 +984,7 @@ class GrpcQueueService:
         self,
         job_id: str,
         worker_id: str,
-        extension_secs: int = 30,
+        extension_secs: int | None = None,
         *,
         lease_id: str,
     ) -> GrpcRenewLeaseResponse:
@@ -951,7 +994,9 @@ class GrpcQueueService:
         Args:
             job_id: Job ID
             worker_id: Worker ID
-            extension_secs: Extension duration in seconds
+            extension_secs: Length of the renewed lease in seconds (5-3600).
+                Omitted, the job keeps the length its lease has; servers up to
+                0.1.131 use their gRPC default, 300 s, instead
             lease_id: Lease fencing token from the dequeued job (required: the
                 server rejects renewal without it). The renewal succeeds only
                 if it matches the job's current lease.
@@ -964,7 +1009,7 @@ class GrpcQueueService:
         request = RenewLeaseRequest(
             job_id=job_id,
             worker_id=worker_id,
-            extension_secs=extension_secs,
+            extension_secs=extension_secs or 0,
             lease_id=lease_id,
         )
 

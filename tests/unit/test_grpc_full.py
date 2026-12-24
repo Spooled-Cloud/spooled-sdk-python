@@ -435,29 +435,33 @@ class TestProcessResponse:
 class TestGrpcClientInit:
     """Tests for SpooledGrpcClient initialization."""
 
-    def test_client_requires_grpc(self):
-        """Test client requires grpcio package."""
-        # This test assumes grpcio IS installed, so it should work
-        from spooled.grpc import SpooledGrpcClient
+    @pytest.mark.parametrize(
+        ("address", "use_tls", "expected"),
+        [
+            ("localhost:50051", None, False),
+            ("127.0.0.1:50051", None, False),
+            ("[::1]:50051", None, False),
+            ("grpc.spooled.cloud:443", None, True),
+            ("spooled.internal:50051", None, True),
+            ("spooled.internal:50051", False, False),
+            ("localhost:50051", True, True),
+        ],
+    )
+    def test_tls_follows_the_address_unless_told(self, monkeypatch, address, use_tls, expected):
+        """Test which channel the client really opens."""
+        from spooled.grpc import client as module
 
-        # Just verify the class exists
-        assert SpooledGrpcClient is not None
+        opened = []
+        for name in ("secure_channel", "insecure_channel"):
+            real = getattr(module.grpc, name)
 
-    def test_auto_tls_detection_localhost(self):
-        """Test TLS is disabled for localhost."""
-        # We can't easily test this without mocking grpc,
-        # but we can verify the logic
-        address = "localhost:50051"
-        host = address.split(":")[0].lower()
-        should_use_tls = host not in ("localhost", "127.0.0.1", "[::1]")
-        assert should_use_tls is False
+            def channel(*args, _name=name, _real=real, **kwargs):
+                opened.append(_name)
+                return _real(*args, **kwargs)
 
-    def test_auto_tls_detection_remote(self):
-        """Test TLS is enabled for remote hosts."""
-        address = "grpc.spooled.cloud:443"
-        host = address.split(":")[0].lower()
-        should_use_tls = host not in ("localhost", "127.0.0.1", "[::1]")
-        assert should_use_tls is True
+            monkeypatch.setattr(module.grpc, name, channel)
+        module.SpooledGrpcClient(address=address, api_key="sp_test_x", use_tls=use_tls).close()
+        assert opened == ["secure_channel" if expected else "insecure_channel"]
 
 
 class TestGrpcQueueService:

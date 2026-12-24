@@ -9,6 +9,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from spooled.types.common import ResponseModel
+
 # Response models read ``status`` as ``WorkerStatus | str`` so a status added
 # by a newer server still parses.
 WorkerStatus = Literal["healthy", "degraded", "offline", "draining"]
@@ -17,7 +19,7 @@ WorkerStatus = Literal["healthy", "degraded", "offline", "draining"]
 JsonValue = Any
 
 
-class Worker(BaseModel):
+class Worker(ResponseModel):
     """Full worker model."""
 
     id: str
@@ -44,7 +46,7 @@ class Worker(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class WorkerSummary(BaseModel):
+class WorkerSummary(ResponseModel):
     """Summary view of a worker."""
 
     id: str
@@ -87,7 +89,7 @@ class RegisterWorkerParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class RegisterWorkerResponse(BaseModel):
+class RegisterWorkerResponse(ResponseModel):
     """Response from registering a worker."""
 
     id: str

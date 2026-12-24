@@ -24,7 +24,7 @@ pip install spooled
 ### Optional Extras
 
 ```bash
-# For real-time events (WebSocket/SSE)
+# For real-time events over WebSocket (SSE works without it)
 pip install "spooled[realtime]"
 
 # For gRPC support
@@ -112,30 +112,51 @@ client.close()
 `shutdown_timeout` seconds and still acks their results, then deregisters. A handler is only
 signalled (`ctx.signal`) and failed once it outlives that timeout or the job's own
 `timeout_seconds`. Without a SIGINT handler, Ctrl+C runs the same `stop()` inside `start()`
-before the `KeyboardInterrupt` propagates (the async worker does the same when its task is
-cancelled). See [docs/WORKER.md](docs/WORKER.md).
+before the `KeyboardInterrupt` propagates, and so does `sys.exit()` in a signal handler (the
+async worker does the same when its task is cancelled). See [docs/WORKER.md](docs/WORKER.md).
 
 If you drive the worker endpoints yourself (`client.jobs.claim/complete/fail/heartbeat`),
 send the `lease_id` from the claimed job on every `complete`, `fail` and `heartbeat`: the API
 requires it (422 without it) and applies the call only to the lease you hold. `SpooledWorker`
 does this for you.
 
+### Dates
+
+Everything that is stored as an instant (`scheduled_at`, `expires_at`) needs a time zone. A
+`datetime` or ISO string without one is refused before a request is sent, because UTC and
+the local time of your machine are equally good guesses, and a wrong one runs a job hours too
+early or too late:
+
+```python
+from datetime import datetime, timedelta, timezone
+
+client.jobs.create({
+    "queue_name": "emails",
+    "payload": {"to": "user@example.com"},
+    "scheduled_at": datetime.now(timezone.utc) + timedelta(hours=1),
+})
+```
+
+`datetime.now().astimezone()` turns a local time into one with a zone. Search filters
+(`created_after`, `created_before`, `since`, `older_than`) take a time without a zone as UTC.
+
 ### List Jobs, History and Paging
 
 ```python
 from datetime import datetime, timezone
 
-page = client.jobs.list({
+filters = {
     "status": ["failed", "deadletter"],   # one status, a list, or "failed,deadletter"
     "q": "invoice",                       # id prefix, queue name or payload.job_type
     "job_type": "send_invoice",           # exact payload.job_type
     "created_after": datetime(2026, 10, 1, tzinfo=timezone.utc),
     "limit": 50,
-})
+}
+page = client.jobs.list(filters)
 for job in page:
     print(job.id, job.status)
 if page.has_more:                         # from the X-Has-More response header
-    next_page = client.jobs.list({"status": ["failed", "deadletter"], "offset": 50})
+    next_page = client.jobs.list({**filters, "offset": 50})  # the same filters
 
 for event in client.jobs.history(job.id):  # oldest first; {"order_dir": "desc"} for newest
     print(event.created_at, event.event_type, event.worker_id)
@@ -231,7 +252,8 @@ The SDK includes a high-performance gRPC client for high-throughput worker scena
 from spooled.grpc import SpooledGrpcClient
 
 # Connect to Spooled Cloud gRPC (TLS required for Cloudflare Tunnel).
-# `SpooledClient(api_key=...).grpc` does this for you and honours `grpc_address=`.
+# `SpooledClient(api_key=...).grpc` does this for you, from `grpc_address=`,
+# `grpc_use_tls=`, `grpc_root_certificates=` and `timeout=`. It needs an API key.
 client = SpooledGrpcClient(
     address="grpc.spooled.cloud:443", 
     api_key="sp_live_...",
@@ -257,7 +279,8 @@ Leases and streams (server behaviour):
 - `queue.dequeue(...)` hands out up to `batch_size` jobs, each with a lease of
   `lease_duration_secs` (5-3600 s; when it is omitted or `0` the server default applies, 300 s on
   Spooled Cloud). A job that can run longer than its lease needs a longer lease, or
-  `queue.renew_lease(job_id, worker_id, extension_secs, lease_id=...)` before it expires.
+  `queue.renew_lease(job_id, worker_id, extension_secs, lease_id=...)` before it expires. Without
+  `extension_secs` the job keeps the length of its lease (servers up to 0.1.131 use 300 s then).
 - `queue.stream_jobs(...)` delivers **one job at a time per stream**: the next job arrives only after
   the previous one on that stream is completed, failed or released. Settle every job, and open one
   stream per job slot to run jobs in parallel (at most 100 open streams per organization).
@@ -284,7 +307,8 @@ Payloads over gRPC are `google.protobuf.Struct`, which has two limits that REST 
 
 - **High Throughput**: Persistent HTTP/2 and Protobuf can reduce overhead; benchmark your workload and network path.
 - **Streaming**: Supports real-time job streaming.
-- **Efficiency**: Uses persistent HTTP/2 connections with keepalives.
+- **Efficiency**: Uses a persistent HTTP/2 connection. Behind a NAT or firewall that drops idle
+  connections, pass `options=[("grpc.keepalive_time_ms", 60_000)]` to `SpooledGrpcClient`.
 
 ## Real-time Events (SSE/WebSocket)
 
@@ -304,6 +328,52 @@ realtime.subscribe(SubscriptionFilter(queue="my-queue"))
 for event in realtime.events():
     print(f"Event: {event.type} - {event.data}")
 ```
+
+- Once connected, the client stays so until `realtime.disconnect()`: it reconnects after every
+  drop, with pauses of up to 30 seconds. Set `max_reconnect_attempts` to give up after that many
+  failed attempts in a row. A token or a subscription that the API rejects (401, 403, 404) ends
+  it at once; the page of a proxy with such a status does not.
+- A first `connect()` that fails raises, and nothing goes on in the background. With
+  `client.realtime(retry_first_connect=True)` it raises as well, but the client goes on trying
+  until it is connected or you call `disconnect()`.
+- `events()` ends after `disconnect()`, and raises the reason when the client gives up. With
+  handlers (`@realtime.on("job.created")`) look at `realtime.last_error`; an `error` event is
+  delivered as well.
+- Several subscriptions add up. After the last `unsubscribe()` no events arrive. Without any
+  subscription you get the events of the whole organization.
+- With a subscription you still get what belongs to no queue and no job, such as `ping` and
+  `system.health`.
+- Events are a live view, not a log: those published while the client is disconnected are lost.
+- Connect after a `fork()` (gunicorn, `multiprocessing`), not before. A forked process has the
+  client without the thread that reads, and shares its socket with the parent.
+
+`AsyncSpooledClient.realtime()` returns this same client, which blocks and calls handlers on
+a background thread. In async code use one of the async clients. `token` may be a function,
+which is called before every connection attempt, so that the client can reconnect after a token
+has expired:
+
+```python
+import asyncio
+
+from spooled import AsyncSpooledClient
+from spooled.realtime import AsyncWebSocketClient, SubscriptionFilter, WebSocketConnectionOptions
+
+async def main():
+    async with AsyncSpooledClient(api_key="sp_live_...") as client:
+        options = WebSocketConnectionOptions(
+            ws_url="wss://api.spooled.cloud",
+            token=client.get_jwt_token,
+        )
+        async with AsyncWebSocketClient(options) as ws:
+            await ws.subscribe(SubscriptionFilter(queue="my-queue"))
+            async for event in ws.events():
+                print(f"Event: {event.type} - {event.data}")
+
+asyncio.run(main())
+```
+
+The handlers of an async client (`@ws.on("job.created")`, `ws.on_event(...)`) run while
+`events()` is iterated: without that loop nothing is read, and a lost connection is not noticed.
 
 ## Configuration
 
@@ -369,6 +439,33 @@ info = client.rate_limit
 print(info.remaining, "of", info.limit, "left until", info.reset, f"({info.scope})")
 ```
 
+### Outages and retries
+
+- Network errors, timeouts, 5xx and rate limits are retried (`RetryConfig`), a `POST` only when
+  repeating it is safe: with an `idempotency_key`, or after a 429. `Retry-After` is waited for.
+- After 5 failed calls in a row the circuit breaker refuses calls for 30 seconds with
+  `CircuitBreakerOpenError` (`CircuitBreakerConfig`). Rate limits do not count. Completing,
+  failing and renewing jobs and worker heartbeats are always sent.
+- Redirects are not followed: `base_url` has to be the final address.
+
+## Webhook Signatures
+
+Check that a webhook comes from Spooled before you use it. Pass the body exactly as it
+arrived, not the parsed JSON:
+
+```python
+from spooled import verify_webhook_signature
+
+@app.post("/webhooks/spooled")          # Flask; any framework works
+def spooled_webhook():
+    if not verify_webhook_signature(request.get_data(), request.headers, WEBHOOK_SECRET):
+        abort(401)
+    event = request.get_json()
+```
+
+It compares the signature in constant time and refuses deliveries older than 5 minutes
+(`tolerance=`). Whatever a sender puts into a request gives `False`, never an exception.
+
 ## API Reference
 
 ### Client Resources
@@ -416,11 +513,11 @@ use these names by convention:
 ## Requirements
 
 - Python 3.10+
-- Core: `httpx>=0.25.0`, `pydantic>=2.0.0`
-- gRPC extra: `grpcio>=1.80.0`, `grpcio-tools>=1.80.0`, `protobuf>=6.33.5`
-- Realtime extra: `websockets>=12.0`, `sseclient-py>=1.8.0`
+- Core: `httpx>=0.25.1`, `pydantic>=2.4.0`
+- gRPC extra: `grpcio>=1.80.0`, `protobuf>=6.33.5`
+- Realtime extra: `websockets>=12.0` (server-sent events need no extra)
 
-The package version is defined in `pyproject.toml`. At runtime, `spooled.__version__`, the default REST `User-Agent`, worker options, and REST/gRPC worker registration read installed package metadata; source-only imports fall back to `1.6.0`.
+The package version is defined in `pyproject.toml`. At runtime, `spooled.__version__`, the default REST `User-Agent`, worker options, and REST/gRPC worker registration read the installed package metadata.
 
 Release maintainers should follow the [publishing checklist](docs/PUBLISHING.md) before creating a tag or publishing to PyPI.
 

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from spooled.types.common import to_rfc3339
+from spooled.types.common import ResponseModel, to_rfc3339
 
 # Backend delivery payload is serde_json::Value (any JSON).
 JsonValue = Any
@@ -44,7 +44,7 @@ WebhookFormat = Literal["json", "slack", "discord", "teams"]
 WebhookLastStatus = Literal["success", "failed", "auto_disabled"]
 
 
-class OutgoingWebhook(BaseModel):
+class OutgoingWebhook(ResponseModel):
     """Outgoing webhook configuration.
 
     ``enabled`` is not purely caller-controlled: after 20 consecutive failed
@@ -77,7 +77,7 @@ class OutgoingWebhook(BaseModel):
     updated_at: datetime
 
 
-class OutgoingWebhookDelivery(BaseModel):
+class OutgoingWebhookDelivery(ResponseModel):
     """Webhook delivery record.
 
     Delivery history is retained, not archived: the per-organization retention
@@ -108,7 +108,7 @@ class CreateOutgoingWebhookParams(BaseModel):
     service's incoming-webhook URL, pasted as it is.
     """
 
-    name: str = Field(..., min_length=1, max_length=100)
+    name: str = Field(..., min_length=1, max_length=255)
     url: str = Field(..., min_length=1)
     events: list[WebhookEvent]
     secret: str | None = None
@@ -141,7 +141,7 @@ class UpdateOutgoingWebhookParams(BaseModel):
     :class:`~spooled.errors.RateLimitError` with code ``QUOTA_EXCEEDED``.
     """
 
-    name: str | None = Field(default=None, min_length=1, max_length=100)
+    name: str | None = Field(default=None, min_length=1, max_length=255)
     url: str | None = Field(default=None, min_length=1)
     events: list[WebhookEvent] | None = None
     secret: str | None = None
@@ -164,7 +164,7 @@ class UpdateOutgoingWebhookParams(BaseModel):
         return payload
 
 
-class TestWebhookResponse(BaseModel):
+class TestWebhookResponse(ResponseModel):
     """Response from testing a webhook."""
 
     success: bool
@@ -174,7 +174,11 @@ class TestWebhookResponse(BaseModel):
 
 
 class ListDeliveriesParams(BaseModel):
-    """Parameters for listing webhook deliveries."""
+    """Which of a webhook's deliveries to return.
+
+    The API answers with the newest 100 deliveries of a webhook and has no
+    filter, so these are applied to that answer by the SDK.
+    """
 
     status: Literal["pending", "success", "failed"] | None = None
     limit: int = Field(default=50, ge=1, le=100)
@@ -183,7 +187,7 @@ class ListDeliveriesParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class RetryDeliveryResponse(BaseModel):
+class RetryDeliveryResponse(ResponseModel):
     """POST /outgoing-webhooks/{id}/retry/{delivery_id} — success + message."""
 
     success: bool
@@ -193,7 +197,7 @@ class RetryDeliveryResponse(BaseModel):
 InboundDeliveryStatus = Literal["created", "duplicate"]
 
 
-class InboundWebhookDelivery(BaseModel):
+class InboundWebhookDelivery(ResponseModel):
     """One entry of the inbound webhook log (``GET /webhooks/deliveries``).
 
     An accepted request to ``POST /webhooks/{org_id}/custom`` (see

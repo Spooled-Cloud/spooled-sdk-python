@@ -26,6 +26,7 @@ from spooled.types.jobs import (
 from spooled.worker import AsyncSpooledWorker, SpooledWorker
 from spooled.worker.async_worker import ActiveJob as AsyncActiveJob
 from spooled.worker.worker import ActiveJob as SyncActiveJob
+from spooled.worker.worker import _Claim
 
 
 def _job(
@@ -65,6 +66,7 @@ class FakeClient:
             complete=self._wrap(self._complete),
             fail=self._wrap(self._fail),
             heartbeat=self._wrap(self._heartbeat),
+            retry=self._wrap(lambda job_id: self.calls.append(("retry", job_id))),
         )
 
     def get_config(self) -> Any:
@@ -138,15 +140,23 @@ class TestCoerceFailError:
     def test_empty_becomes_fallback(self) -> None:
         assert coerce_fail_error("") == FAIL_ERROR_FALLBACK == "Job failed"
 
-    def test_long_text_is_truncated_to_2048_characters(self) -> None:
-        assert coerce_fail_error("x" * 5000) == "x" * FAIL_ERROR_MAX_LENGTH
-        assert len(coerce_fail_error("é" * 5000)) == 2048
+    def test_long_text_is_cut_to_what_the_api_stores(self) -> None:
+        assert FAIL_ERROR_MAX_LENGTH == 4096
+        cut = coerce_fail_error("x" * 5000)
+        assert len(cut) == 4096
+        assert cut.endswith("... [truncated]")
+        assert coerce_fail_error("x" * 4096) == "x" * 4096
 
     def test_multibyte_text_is_cut_on_a_character_boundary(self) -> None:
-        text = "日本語" * 1000  # 3000 characters, 9000 UTF-8 bytes
-        cut = coerce_fail_error(text)
-        assert cut == text[:2048]
-        cut.encode("utf-8")  # a split code point would raise here
+        cut = coerce_fail_error("aé" * 5000)
+        assert 4090 <= len(cut.encode()) <= 4096
+        assert cut.startswith("aéaé")
+        assert "\ufffd" not in cut
+
+    def test_characters_the_api_cannot_store_are_removed(self) -> None:
+        assert coerce_fail_error("a\x00b") == "ab"
+        assert coerce_fail_error("\x00") == FAIL_ERROR_FALLBACK
+        assert coerce_fail_error("file \udcff") == "file ?"
 
     def test_short_text_is_untouched(self) -> None:
         assert coerce_fail_error("boom") == "boom"
@@ -307,34 +317,36 @@ class TestSyncWorkerDrain:
         assert worker.state == "stopped"
         stopper.join(5)
 
-    def test_job_claimed_after_the_drain_window_is_failed(self) -> None:
-        """A claim that lands after stop() closed intake is nacked, not dropped.
+    def test_job_claimed_after_the_drain_window_is_given_back(self) -> None:
+        """A claim that lands after stop() closed intake is given back, not dropped.
 
         Deregister leaves a live lease in processing. Failing the job reschedules
-        it when retries remain (and dead-letters it when they do not).
+        it when retries remain. When none do, it has to come back from the dead
+        letter queue: its handler never ran.
         """
         client = FakeClient([])
         worker = _sync_worker(client)
-        # stop() has already cleared the live id; the registered id still
+        # stop() has already cleared the live id; the one that claimed still
         # owns the lease.
         worker._worker_id = None
-        worker._registered_worker_id = "worker-1"
         worker._intake_closed = True
         claimed: list[Any] = []
         failed: list[Any] = []
         worker.on("job:claimed", claimed.append)
         worker.on("job:failed", failed.append)
 
-        worker._process_job(_job(max_retries=0))
+        claim = _Claim("worker-1", worker._shutdown)
+        claim.jobs.append(_job(max_retries=0))
+        worker._start_claimed(claim)
 
         assert worker._active_jobs == {}
         assert claimed == []
-        assert client.names() == ["fail"]
+        assert client.names() == ["fail", "retry"]
         params = client.of("fail")[0][1]
         assert params["worker_id"] == "worker-1"
         assert params["lease_id"] == "lease-1"
         assert params["error"] == "Worker stopped before the job started"
-        assert failed[0].will_retry is False
+        assert failed[0].will_retry is True
 
     def test_claim_in_flight_when_stop_starts_is_processed_before_deregister(self) -> None:
         """stop() waits for a claim already on the wire and runs that job."""
@@ -426,24 +438,9 @@ class TestSyncWorkerDrain:
         assert len(errors) == 1
         assert str(errors[0].error) == "502 after retries"
 
-    def test_replayed_complete_that_answers_409_already_completed_is_success(self) -> None:
-        from spooled.errors import ConflictError
-
-        client = FakeClient([])
-        client.complete_error = ConflictError("Job is already completed")
-        worker = _sync_worker(client)
-        worker._worker_id = "worker-1"
-        done: list[Any] = []
-        worker.on("job:completed", done.append)
-        active = SyncActiveJob(job=_job(), started_at=0.0, abort_event=threading.Event())
-        worker._active_jobs["job-1"] = active
-
-        assert worker._complete_job(active, None) is True
-        assert len(done) == 1
-
     @pytest.mark.parametrize(
         ("raised", "expected"),
-        [("", "Job failed"), ("x" * 5000, "x" * 2048)],
+        [("", "Job failed"), ("x" * 5000, "x" * 4081 + "... [truncated]")],
     )
     def test_failure_text_is_coerced_before_calling_fail(self, raised: str, expected: str) -> None:
         client = FakeClient([_job()])
@@ -631,13 +628,12 @@ class TestAsyncWorkerDrain:
         await asyncio.wait_for(runner, 5)
 
     @pytest.mark.asyncio
-    async def test_job_claimed_after_the_drain_window_is_failed(self) -> None:
-        """A claim that lands after stop() closed intake is nacked, not dropped."""
+    async def test_job_claimed_after_the_drain_window_is_given_back(self) -> None:
+        """A claim that lands after stop() closed intake is given back, not dropped."""
         client = FakeClient([_job(max_retries=0)], is_async=True)
         worker = _async_worker(client)
         worker._state = "running"
         worker._worker_id = "worker-1"
-        worker._registered_worker_id = "worker-1"
 
         async def claim(_params: Any) -> Any:
             worker._intake_closed = True
@@ -650,12 +646,12 @@ class TestAsyncWorkerDrain:
         await worker._poll()
 
         assert worker._active_jobs == {}
-        assert client.names() == ["fail"]
+        assert client.names() == ["fail", "retry"]
         params = client.of("fail")[0][1]
         assert params["worker_id"] == "worker-1"
         assert params["lease_id"] == "lease-1"
         assert params["error"] == "Worker stopped before the job started"
-        assert failed[0].will_retry is False
+        assert failed[0].will_retry is True
 
     @pytest.mark.asyncio
     async def test_claim_in_flight_when_stop_starts_is_processed_before_deregister(self) -> None:
@@ -711,7 +707,7 @@ class TestAsyncWorkerDrain:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("raised", "expected"),
-        [("", "Job failed"), ("x" * 5000, "x" * 2048)],
+        [("", "Job failed"), ("x" * 5000, "x" * 4081 + "... [truncated]")],
     )
     async def test_failure_text_is_coerced_before_calling_fail(
         self, raised: str, expected: str

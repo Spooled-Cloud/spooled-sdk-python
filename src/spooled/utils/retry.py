@@ -11,9 +11,13 @@ from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 from spooled.config import RetryConfig
-from spooled.errors import RateLimitError, SpooledError
+from spooled.errors import RateLimitError, ServerError, SpooledError
 
 T = TypeVar("T")
+
+# ``Retry-After`` counts whole seconds, so settings that wait only milliseconds
+# could never honour one: this much is always waited for.
+MIN_SERVER_WAIT = 5.0
 
 
 def should_retry(
@@ -43,12 +47,9 @@ def should_retry(
     if not idempotent:
         return False
 
-    # Retry retryable errors
-    if isinstance(error, SpooledError):
-        return error.is_retryable()
-
-    # Retry on connection errors (generic exceptions from httpx)
-    return True
+    # Anything else is no answer and no network problem but a local mistake (a
+    # body that cannot be encoded, a closed client): it would only repeat itself.
+    return isinstance(error, SpooledError) and error.is_retryable()
 
 
 def calculate_delay(
@@ -56,10 +57,13 @@ def calculate_delay(
     config: RetryConfig,
     retry_after: int | None = None,
 ) -> float:
-    """Calculate delay with exponential backoff and jitter."""
-    # Use retry_after from rate limit response if provided
+    """Calculate delay with exponential backoff and jitter.
+
+    ``retry_after`` (the server's ``Retry-After``) is returned uncut: a request
+    sent earlier than the server asked for is refused again.
+    """
     if retry_after is not None and retry_after > 0:
-        return min(float(retry_after), config.max_delay)
+        return float(retry_after)
 
     # Exponential backoff: base_delay * factor^(attempt-1)
     delay = config.base_delay * (config.factor ** (attempt - 1))
@@ -73,11 +77,59 @@ def calculate_delay(
     return delay
 
 
+class _Pauses:
+    """Decides, for one call, whether and how long to wait before the next try."""
+
+    def __init__(
+        self,
+        config: RetryConfig,
+        on_retry: Callable[[int, Exception, float], None] | None,
+        idempotent: bool,
+        also: Callable[[Exception], bool] | None,
+    ) -> None:
+        self._config = config
+        self._also = also
+        self._on_retry = on_retry
+        self._idempotent = idempotent
+        self._attempt = 0
+        # What the settings may wait altogether also bounds the waits the server
+        # asks for. Beyond it the caller gets the error, with its
+        # ``retry_after``, instead of a call that seems to hang.
+        self._server_wait_left = max(config.max_delay * config.max_retries, MIN_SERVER_WAIT)
+
+    def after(self, error: Exception) -> float | None:
+        """Seconds to wait after ``error``, or None when it is final."""
+        self._attempt += 1
+        if not should_retry(error, self._attempt, self._config, self._idempotent) and not (
+            self._also is not None
+            and self._also(error)
+            and self._attempt <= self._config.max_retries
+        ):
+            return None
+        asked = 0
+        if isinstance(error, (RateLimitError, ServerError)):
+            asked = error.retry_after or 0
+        if asked > 0 and getattr(error, "retry_after_sent", True):
+            self._server_wait_left -= asked
+            if self._server_wait_left < 0:
+                return None
+            delay = calculate_delay(self._attempt, self._config, asked)
+        elif asked > 0:
+            # A 429 without a Retry-After: the value is only a guess.
+            delay = min(float(asked), self._config.max_delay)
+        else:
+            delay = calculate_delay(self._attempt, self._config)
+        if self._on_retry:
+            self._on_retry(self._attempt, error, delay)
+        return delay
+
+
 def with_retry(
     fn: Callable[[], T],
     config: RetryConfig,
     on_retry: Callable[[int, Exception, float], None] | None = None,
     idempotent: bool = True,
+    also: Callable[[Exception], bool] | None = None,
 ) -> T:
     """
     Execute a function with retry logic.
@@ -87,6 +139,7 @@ def with_retry(
         config: Retry configuration
         on_retry: Optional callback called before each retry with (attempt, error, delay)
         idempotent: Whether the operation is safe to replay (see ``should_retry``)
+        also: Names further errors after which to try again
 
     Returns:
         The result of the function
@@ -94,33 +147,15 @@ def with_retry(
     Raises:
         The last exception if all retries are exhausted
     """
-    last_error: Exception | None = None
-
-    for attempt in range(1, config.max_retries + 2):
+    pauses = _Pauses(config, on_retry, idempotent, also)
+    while True:
         try:
             return fn()
         except Exception as e:
-            last_error = e
-
-            if not should_retry(e, attempt, config, idempotent):
+            delay = pauses.after(e)
+            if delay is None:
                 raise
-
-            # Get retry_after from rate limit error
-            retry_after: int | None = None
-            if isinstance(e, RateLimitError):
-                retry_after = e.retry_after
-
-            delay = calculate_delay(attempt, config, retry_after)
-
-            if on_retry:
-                on_retry(attempt, e, delay)
-
-            time.sleep(delay)
-
-    # Should not reach here, but satisfy type checker
-    if last_error:
-        raise last_error
-    raise RuntimeError("Retry loop exited unexpectedly")
+        time.sleep(delay)
 
 
 async def with_retry_async(
@@ -128,6 +163,7 @@ async def with_retry_async(
     config: RetryConfig,
     on_retry: Callable[[int, Exception, float], None] | None = None,
     idempotent: bool = True,
+    also: Callable[[Exception], bool] | None = None,
 ) -> T:
     """
     Execute an async function with retry logic.
@@ -137,6 +173,7 @@ async def with_retry_async(
         config: Retry configuration
         on_retry: Optional callback called before each retry with (attempt, error, delay)
         idempotent: Whether the operation is safe to replay (see ``should_retry``)
+        also: Names further errors after which to try again
 
     Returns:
         The result of the function
@@ -144,30 +181,12 @@ async def with_retry_async(
     Raises:
         The last exception if all retries are exhausted
     """
-    last_error: Exception | None = None
-
-    for attempt in range(1, config.max_retries + 2):
+    pauses = _Pauses(config, on_retry, idempotent, also)
+    while True:
         try:
             return await fn()
         except Exception as e:
-            last_error = e
-
-            if not should_retry(e, attempt, config, idempotent):
+            delay = pauses.after(e)
+            if delay is None:
                 raise
-
-            # Get retry_after from rate limit error
-            retry_after: int | None = None
-            if isinstance(e, RateLimitError):
-                retry_after = e.retry_after
-
-            delay = calculate_delay(attempt, config, retry_after)
-
-            if on_retry:
-                on_retry(attempt, e, delay)
-
-            await asyncio.sleep(delay)
-
-    # Should not reach here, but satisfy type checker
-    if last_error:
-        raise last_error
-    raise RuntimeError("Retry loop exited unexpectedly")
+        await asyncio.sleep(delay)

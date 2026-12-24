@@ -4,6 +4,256 @@ All notable changes to the Spooled Python SDK are documented here.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-24
+
+### Security
+
+- **An id can no longer send a call to another endpoint.** Ids went into the URL as
+  they were, so an application that passed on an id from its own users could be made
+  to call anything its key may call: `client.jobs.cancel("../queues/orders?delete_jobs=true#")`
+  deleted a queue with its jobs. Every method that takes an id now checks it before a
+  request leaves. An id that is empty, is `.` or `..`, or contains a slash, a backslash,
+  `?`, `#`, `%` or a control character raises `ValidationError` (code
+  `INVALID_PATH_PARAMETER`); no id the API issues looks like that. Queue names are
+  escaped instead, so every existing name still works; only an empty name, `.` and `..`
+  are refused.
+
+- **`with_options()` does not mix two identities.** On a client with an access token,
+  `with_options(api_key=...)` kept using the inherited token for REST and the new key
+  for gRPC, so one client talked to two organizations. A new `api_key` or
+  `access_token` now replaces the inherited key and tokens (`admin_key` stays).
+- Printing a `SpooledClientConfig` or `client.get_config()` no longer shows the API key,
+  the tokens or the admin key.
+
+- The lowest allowed `pydantic` is now 2.4.0: earlier releases have PYSEC-2026-1812, a
+  regular expression that a crafted email address can stall.
+- The lowest allowed `httpx` is now 0.25.1: 0.25.0 cannot be installed with a patched `h11`
+  (PYSEC-2026-348).
+
+### Added
+
+- Python 3.15 is tested and listed as supported.
+
+- `verify_webhook_signature(body, headers, secret)` checks that a webhook comes from Spooled:
+  constant-time comparison, a 5 minute window, and `False` for anything malformed.
+- `auth.verify_email_login(email, code)` finishes what `start_email_login()` begins, and that
+  one takes a `turnstile_token` for servers that ask for it.
+- `api_keys.list()` takes `limit` and `offset`. Keys past the newest 100 could not be listed.
+- `api_keys.list()`, `webhooks.list_inbound_deliveries()`, `webhooks.get_deliveries()` and
+  `admin.list_organizations()` return a `Page` with `has_more`, still a `list`; the last one
+  also has `total`, and takes `search`, `sort_by` and `sort_order`.
+- `grpc_use_tls` and `grpc_root_certificates` for `client.grpc`, which now also uses the
+  client's `timeout`. A self-hosted server without TLS could not be reached.
+- `enqueue(scheduled_at=...)` over gRPC, `jobs.get_stats(queue_name)`, `expires_at` for workflow
+  jobs, and `is_active` in `schedules.update()`.
+- Fields that the API sends and the models dropped: `deadletter_jobs` of a queue, `job_status` of
+  a schedule run, `is_system` and `queues` of API keys, `grpc` and `scheduler` of the health
+  report, `pending_billing_email` and `billing_email_verified_at` of an organization, `usage`
+  in the admin list, `scheduled` on the dashboard.
+- `retry_first_connect` for all realtime clients: go on trying when the first attempt fails.
+- `QuotaExceededError`, `UnsupportedOperationError`, `is_lease_expired`, `create_client` and
+  `create_async_client` can be imported from `spooled`, and `AsyncJobContext` from
+  `spooled.worker`.
+
+### Changed
+
+- **A time without a time zone is refused at once** for `scheduled_at` and `expires_at` (jobs,
+  bulk items, workflow jobs, API keys), with a message that says what to write. The API always
+  refused it ("premature end of input"). The error is now the `ValidationError` of pydantic, as
+  for other parameters of the wrong type, and no `SpooledError`. Search filters still take such
+  a time as UTC.
+- **Renewing a lease without a length leaves the length to the server.** `jobs.heartbeat()` sent
+  30 seconds and `renew_lease()` over gRPC too, so a job claimed for 10 minutes was handed to
+  another worker 30 seconds after its first heartbeat. Over REST the server renews for the
+  length the lease was claimed with. Over gRPC servers up to 0.1.131 renew for 300 seconds;
+  pass `extension_secs` for a longer job. `jobs.claim()` without a length gets the server's
+  default, which is 30 seconds unless its operator changed it. In the models
+  `ClaimJobsParams`, `JobHeartbeatParams` and `GrpcRenewLeaseRequest` that field is now `None`
+  by default instead of 30.
+- Parameters that the API does not apply are not sent any more and give a `UserWarning`:
+  `queue_name` in `schedules.update()`, `settings` and `custom_limits` in
+  `admin.create_organization()`, `name` in `admin.update_organization()`. They looked accepted.
+- `client.grpc` of a client without an API key raises `UnsupportedOperationError`. The gRPC API
+  does not take access tokens, so every call failed.
+- Sending on a `process_jobs()` stream that the server has ended logs a warning; the request
+  was lost without a word.
+- **An established realtime connection comes back until you disconnect.** The clients gave up
+  after 10 failed attempts, about four minutes, and a consumer then waited for ever without an
+  error. `max_reconnect_attempts` is `None` (no limit) by default now; a number works as before.
+  The pause between attempts is at most 30 seconds in every client. A first `connect()` that
+  fails still raises and stops.
+- **When a realtime client gives up, it says why.** That is after `max_reconnect_attempts` or
+  when the API rejects the token. `WebSocketClient` now has `last_error` and delivers an `error`
+  event, as `client.realtime()` does. `events()` raises the reason in every client.
+- **`events()` of `client.realtime()` ends or raises** instead of blocking for ever: it raises
+  the reason when the client gives up, and returns after the last event of a finished job.
+- `connect(filter)` of `client.realtime()` adds a subscription, for both connection types.
+  For WebSocket the argument was ignored. `reconnect(filter)` replaces all subscriptions.
+- Server-sent events no longer need the `realtime` extra.
+- **Workers log.** A handler that raises is logged with its traceback at ERROR, and failed
+  claims, heartbeats and acks at WARNING (each problem at most once a minute), on the
+  loggers `spooled.worker.worker` and `spooled.worker.async_worker`. Without an `error` or
+  `job:failed` listener nothing was visible before, not even a revoked API key.
+- **`start()` of the sync worker drains after `sys.exit()`, too.** It stops as after Ctrl+C,
+  running handlers get up to `shutdown_timeout`, and then `SystemExit` goes on. Claims are sent
+  from a thread of their own, so a signal does not cut one short.
+- **Workers claim less often while claims fail,** down to once in 10 seconds (or
+  `poll_interval`, if that is longer), instead of once per `poll_interval`.
+- `SpooledWorker.process()` refuses an `async def` handler with `TypeError`. Every job of
+  such a handler failed.
+- A failure text is cut at 4096 bytes, the most the API stores, and marked with
+  `... [truncated]`, instead of at 2048 characters. `jobs.fail()` accepts text of any length.
+- **`Retry-After` is waited for in full.** It was cut to `retry.max_delay` (30 s), so the
+  retry went out while the limit still held, and it was ignored on a 5xx. A 429 or 5xx is
+  now retried after the time the server asked for. If that is more than all retries
+  together may wait (`max_delay * max_retries`, 90 s by default), the call raises at once
+  instead of retrying in vain. `ServerError.retry_after` holds the value of a 5xx.
+- **The circuit breaker counts outages, and each failing call once.** A rate limit (429)
+  counted as a failure and so did every retry, so two throttled calls blocked the whole
+  client for 30 seconds. Only network errors, timeouts, 408 and 5xx count now. While
+  half-open the breaker lets as many requests through at a time as it needs to close.
+- **Only errors of the network or the API are retried.** A closed client or a body that
+  cannot be encoded used to sleep through all retries (about 8 seconds) first.
+- An answer that cannot be read is a `SpooledError` with code `INVALID_RESPONSE` instead of
+  a raw `JSONDecodeError`: broken JSON, or a web page (a login page, a parked domain),
+  which made calls such as `jobs.cancel()` look successful.
+- A redirect raises a `SpooledError` with code `REDIRECT` that names the target. As before
+  it is not followed; the message used to be "Unknown error".
+- An error page of a proxy gives `HTTP 502 Bad Gateway` and the start of a plain text body
+  as the message instead of "Unknown error".
+- **The page of a proxy or a firewall is an outage, not an answer.** While the API restarts,
+  whatever stands in front of it may answer 404, 403 or a web page with status 200. The
+  workers gave a finished result up for that and the job ran again. An answer counts as the
+  API's own when it has the header `X-Api-Version` or an error body with a text `code` and
+  `message`. After any other, acks and heartbeats are repeated, an established realtime
+  connection goes on trying, and a lookup is repeated before it raises `NotFoundError`.
+- A blank `idempotency_key`, which the API ignores, no longer makes `jobs.create()` repeat
+  a request that may have created a job already.
+- `health.get()` raises at once when the API reports that it is unhealthy, with the report
+  in `error.details`, instead of retrying for 8 seconds. Health checks neither wait for an
+  open circuit breaker nor count for it.
+- `get_jwt_token(force_refresh=True)` also renews a configured access token when the client
+  has a refresh token.
+
+### Deprecated
+
+- `grpcio-tools` in the extra `grpc` and `sseclient-py` in the extra `realtime`. The SDK does not
+  use them any more; they leave with the next major version. A program that imports them itself
+  should name them in its own requirements.
+- Using an `AsyncSpooledClient` again after `close()`. It still opens new connections, which
+  nothing closes, and gives a `DeprecationWarning`. The sync client raises an error.
+- `HAS_SSE` in `spooled.realtime.sse`, `HAS_SSE` and `HAS_HTTPX` in `spooled.realtime.unified`.
+  They are always true.
+
+### Fixed
+
+- **Type checkers see the real classes.** `SpooledClient`, `AsyncSpooledClient`, both workers,
+  `SpooledGrpcClient` and `SpooledRealtime` were `Any` when imported from `spooled`, so no
+  mistake was found and editors completed nothing.
+- **`webhooks.get_deliveries()` applies `status`, `limit` and `offset`.** The API has no such
+  filters and ignored them: a loop over pages got the same 100 rows for ever.
+- `jobs.create({"payload": None})` sends the payload instead of dropping it.
+- Names of outgoing webhooks may have up to 255 characters, and `schedules.list()` takes a
+  `limit` of up to 500, as the API does.
+- An answer that does not fit its model no longer prints the answer in the error, which could
+  show a new API key.
+- A `process_jobs()` stream that the server ended left a thread behind. `stream_jobs()` calls
+  `on_end` after an error as well.
+- **`client.realtime(type="sse")` delivers what is subscribed to.** Only one subscription
+  counted, `unsubscribe()` did nothing, a reconnect fell back to another filter or to none,
+  and the reader of an older stream stayed behind and closed the new one a minute later.
+- **`AsyncWebSocketClient.events()` survives the server's hourly close and more than one
+  failed reconnect.** It ended without a word after the first and raised after the second.
+- **Unsubscribing the last filter means "no events".** The server then sent those of the
+  whole organization. Other filters on the same queue are no longer dropped with one.
+- **`disconnect()` during a reconnect attempt sticks,** ends `events()` and leaves no thread
+  behind. The client connected again on its own. It waits at most 3 seconds, not 10, for the
+  goodbye of a server that has vanished.
+- A WebSocket whose server has vanished without closing is noticed after about a minute with
+  every version of `websockets`. The sync clients waited for ever with versions before 15.
+- `sys.exit()` in a realtime handler, or a `debug` function that raises, no longer ends the
+  thread that reads events. The client looked connected and delivered nothing.
+- A WebSocket that the API refuses with 401 or 403 raises the typed error at once instead
+  of using up all attempts. It is also still an instance of the exception that `websockets`
+  raised (`InvalidStatus`). `client.realtime()` renews a cached token that was refused.
+- The four stand-alone clients accept a function as `token`, called before every connection
+  attempt (`token=client.get_jwt_token`; for the async clients it may be `async def`). With a
+  fixed JWT they could not reconnect after it had expired.
+- Two `events()` loops on one `AsyncWebSocketClient` both end after `disconnect()`. One of them
+  waited for ever, and its connection stayed open.
+- `AsyncSSEClient` lost events whose text contains U+2028, U+2029 or U+0085.
+- On Python 3.10 `RealtimeEvent.timestamp` was the time of arrival, not the server's.
+- The debug output of the realtime clients no longer contains the token.
+- `websockets` 17 no longer warns about how the connection is opened.
+- **A worker delivers a finished result once the API is back.** An ack that failed for
+  longer than the HTTP retries (about 7 seconds) was dropped, although the job's lease was
+  still running: the job ran again, or was dead-lettered although it had succeeded. Both
+  workers now repeat `complete` and `fail` until the API answers or the lease ends, and
+  keep renewing the lease meanwhile.
+- **The sync worker does not lose concurrency slots.** Each job that exceeded its
+  `timeout_seconds` while its handler stopped as told cost one slot for good; with none
+  left the worker stayed "healthy" and claimed nothing. The async worker had the opposite
+  fault: a handler that ignored its cancellation did not count, so more than
+  `concurrency` handlers ran at a time.
+- **A lost lease is noticed.** The API answers 404 once an expired job went back to the
+  queue, which the workers took for a passing error: the handler kept running next to the
+  new one. They now signal (async: cancel) the handler and emit `job:lease_lost`, also when
+  no heartbeat got through until the lease ended, and when the same worker claims the job
+  again.
+- **One heartbeat without an answer does not cost the lease.** It waited for the client's
+  timeout (30 s by default, the length of a default lease) before the next one was sent. Now
+  another one goes out beside it, and the same goes for `complete` and `fail`. The first is not
+  cut off, so a server that is only slow is still heard: up to 10 seconds for a heartbeat, even
+  if the lease is shorter, and up to the client's timeout for an ack.
+- **A claim that is answered late does not cost the job its lease.** The first renewal was timed
+  from the start of the handler instead of from the claim. With the default lease of 30 seconds,
+  a claim that took longer than 15 seconds had its longer jobs run twice.
+- **A result without a JSON form, or one the API refuses, fails the job** with the reason.
+  Only an `error` event was emitted, and the job ran again until its retries were used up.
+  `NaN` and the infinities have no JSON form either; they were stored as `null` without a word.
+- **`sys.exit()` in a handler, or an awaited task that was cancelled in an async one, fails the
+  job.** Neither was reported at all, and `sys.exit()` in an async handler ended the event loop
+  with all other jobs.
+- **SIGTERM during a claim loses no job.** With `signal.signal(signal.SIGTERM, lambda *_:
+  worker.stop())`, as the README shows, the jobs that this claim brought never ran and were
+  failed: each such deploy cost them a retry, or put them into the dead letter queue. They now
+  run within `shutdown_timeout`. The same goes for Ctrl+C, for `sys.exit()` in the signal
+  handler, for a `stop()` in a `job:claimed` listener, and for a cancelled `start()` of the
+  async worker.
+- **A job that never ran is given back.** When a claim is answered only after
+  `shutdown_timeout`, or no thread can be started for a job, both workers return it to the queue
+  even if it has no retries left. It ended in the dead letter queue. This needs the program to run
+  until the answer is there; if it ends first, the job waits for its lease to run out.
+- **`start()` after a `stop()` that did not wait for a claim does not mix the two runs.** The late
+  jobs were run under the new worker id, so none of their results was accepted, and the sync
+  worker polled twice from then on.
+- An interrupted `start()` (Ctrl+C, `sys.exit()` in a signal handler, a cancelled task) that was
+  still registering takes the worker off the server's list again.
+- **`stop()` in a signal handler cannot hang.** A signal that arrived just when the sync worker
+  began or ended its pause between two claims left it waiting for itself for ever.
+- The async worker logs a warning when a handler blocks the event loop for so long that a lease
+  ends.
+- **`stop()` while `start()` is registering is honoured.** It was ignored, and the worker
+  ran until it was killed.
+- **`stop()` from inside a job handler works.** The sync worker waited for itself and failed
+  the finished job; the async worker never finished stopping. A second `stop()` waits for
+  the first, and cancelling `await worker.stop()` no longer leaves the worker half stopped.
+- **`SpooledWorker(auto_start=True)` starts the worker,** when `process()` registers the
+  handler. It tried to start before that was possible and never ran.
+- A worker can be started again after a failed registration (and after `stop()`).
+- A hung sync handler no longer keeps the process alive after `start()` has returned.
+- The async worker awaits event listeners that are `async def` functions, and completes the
+  job of a handler that is a plain function instead of failing it after it ran.
+- `heartbeat_fraction=1.0` renewed the lease just when it ended; anything above 0.9 now
+  counts as 0.9.
+- **Acks and heartbeats get through while the circuit breaker is open.** After a few
+  seconds without the API the breaker stayed open for 30 seconds, the length of a default
+  lease. `complete`, `fail` and heartbeats were refused inside the client all that time, so
+  finished results were lost and running jobs were handed to another worker.
+- **An ack whose answer got lost is not reported as an error.** When `jobs.complete()` or
+  `jobs.fail()` had been carried out but the connection dropped, the retry was refused
+  ("already completed", 404 or `LEASE_EXPIRED`) and the call raised. It now succeeds.
+
 ## [1.7.0] - 2026-11-16
 
 gRPC claims use the server's default lease when none is given, gRPC payloads keep

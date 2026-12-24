@@ -9,13 +9,15 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from spooled.types.common import ResponseModel
+
 # Backend `tags` is serde_json::Value: object (`{"urgent": true}`) or string array.
 JsonTags = dict[str, Any] | list[Any] | None
 # Backend payload_template / metadata is serde_json::Value (any JSON).
 JsonValue = Any
 
 
-class Schedule(BaseModel):
+class Schedule(ResponseModel):
     """Full schedule model."""
 
     id: str
@@ -39,13 +41,15 @@ class Schedule(BaseModel):
     updated_at: datetime
 
 
-class ScheduleRun(BaseModel):
+class ScheduleRun(ResponseModel):
     """Schedule execution history entry."""
 
     id: str
     schedule_id: str
     job_id: str | None = None
     status: str  # 'pending' | 'running' | 'completed' | 'failed'
+    # The status of the job itself, for example 'deadletter'.
+    job_status: str | None = None
     error_message: str | None = None
     started_at: datetime
     completed_at: datetime | None = None
@@ -70,7 +74,7 @@ class CreateScheduleParams(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class CreateScheduleResponse(BaseModel):
+class CreateScheduleResponse(ResponseModel):
     """Response from creating a schedule."""
 
     id: str
@@ -86,13 +90,13 @@ class UpdateScheduleParams(BaseModel):
     description: str | None = None
     cron_expression: str | None = None
     timezone: str | None = None
-    # The update route does not apply queue_name (the stored queue is left
-    # as it is), so a longer value is not a 400 the way create is.
+    # Not sent: a schedule keeps its queue. Create a new one for another queue.
     queue_name: str | None = Field(default=None, min_length=1, max_length=255)
     payload_template: JsonValue = None
     priority: int | None = Field(default=None, ge=-100, le=100)
     max_retries: int | None = Field(default=None, ge=0, le=100)
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    is_active: bool | None = None
     tags: JsonTags = None
     metadata: JsonValue = None
 
@@ -104,13 +108,13 @@ class ListSchedulesParams(BaseModel):
 
     queue_name: str | None = None
     is_active: bool | None = None
-    limit: int = Field(default=50, ge=1, le=100)
+    limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
     model_config = {"extra": "forbid"}
 
 
-class TriggerScheduleResponse(BaseModel):
+class TriggerScheduleResponse(ResponseModel):
     """Response from manually triggering a schedule."""
 
     job_id: str

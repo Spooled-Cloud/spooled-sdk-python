@@ -7,44 +7,41 @@ Provides a common interface for both WebSocket and SSE connections.
 from __future__ import annotations
 
 import contextlib
-import json
 import queue
-import random
-import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 from urllib.parse import quote
 
-from spooled.errors import SpooledError, create_error_from_response
-from spooled.realtime.events import (
-    RealtimeEvent,
-    RealtimeEventType,
-    SubscribeCommand,
-    UnsubscribeCommand,
+import httpx
+
+from spooled.errors import AuthenticationError
+from spooled.realtime._core import (
+    CLOSE_SECONDS,
+    Connection,
+    Filters,
+    SseDecoder,
+    WebSocketLink,
+    debug_hook,
+    end_stream,
+    entered,
+    event_from_frame,
+    event_from_sse,
+    filter_id,
+    gave_up_event,
+    refusal,
+    without_token,
 )
-from spooled.realtime.sse import SSE_TIMEOUT, closes_job_stream
-from spooled.realtime.websocket import _mark_socket_open, _reset_budget_if_stable
+from spooled.realtime.events import RealtimeEvent, RealtimeEventType
+from spooled.realtime.sse import SSE_TIMEOUT, closes_job_stream, is_stream, stream_error
+from spooled.utils.path import id_segment
+
+# Deprecated, always true.
+HAS_SSE = True
+HAS_HTTPX = True
 
 # Optional imports
-try:
-    import httpx
-
-    HAS_HTTPX = True
-except ImportError:
-    HAS_HTTPX = False
-    httpx = None  # type: ignore[assignment]
-
-try:
-    import sseclient
-
-    HAS_SSE = True
-except ImportError:
-    HAS_SSE = False
-    sseclient = None  # type: ignore[assignment]
-
 try:
     import websockets
     import websockets.sync.client as sync_ws
@@ -84,7 +81,9 @@ class SpooledRealtimeOptions:
     token: str = ""
     type: Literal["websocket", "sse"] = "websocket"
     auto_reconnect: bool = True
-    max_reconnect_attempts: int = 10
+    # Failed attempts in a row after which the client gives up. None: it goes on
+    # until disconnect().
+    max_reconnect_attempts: int | None = None
     reconnect_delay: float = 1.0
     max_reconnect_delay: float = 30.0
     debug: Callable[[str, Any], None] | None = None
@@ -94,6 +93,12 @@ class SpooledRealtimeOptions:
     # re-login on every reconnect -- it only refreshes once the token nears
     # expiry. When None, ``token`` is reused verbatim.
     token_provider: Callable[[], str] | None = None
+    # Called when the server refused the token (401), before ``token_provider`` is
+    # asked once more. It has to make sure that the provider returns a new one.
+    on_token_refused: Callable[[], object] | None = None
+    # Go on trying in the background when the first connect() fails. Otherwise that
+    # one raises and the client stops; only an open connection is reconnected.
+    retry_first_connect: bool = False
 
 
 @dataclass
@@ -116,6 +121,53 @@ StateChangeHandler = Callable[[ConnectionState], None]
 # ─────────────────────────────────────────────────────────────────────────────
 # Unified Realtime Client
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+class _SseLink:
+    """An open event stream."""
+
+    def __init__(self, url: str, token: str) -> None:
+        self.url = url
+        self.finished = False
+        self._is_job_stream = "/events/jobs/" in url
+        # SSE streams are quiet between events; httpx's default 5 s read
+        # timeout would tear down healthy connections (see realtime/sse.py).
+        self._client = httpx.Client(timeout=SSE_TIMEOUT)
+        try:
+            # send(stream=True) keeps the response open until it is closed; a
+            # hand-entered client.stream(...) was closed by the GC (see sse.py).
+            self._response = self._client.send(
+                self._client.build_request(
+                    "GET",
+                    url,
+                    headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+                ),
+                stream=True,
+            )
+            # A 401/403/429 answers with a JSON error body, which would parse as
+            # an empty stream that "ended cleanly": raise the typed error instead.
+            if not is_stream(self._response):
+                raise stream_error(self._response)
+        except BaseException:
+            self._client.close()
+            raise
+
+    def events(self) -> Iterator[RealtimeEvent]:
+        decoder = SseDecoder()
+        try:
+            for chunk in self._response.iter_bytes():
+                for name, data in decoder.feed(chunk):
+                    event = event_from_sse(name, data)
+                    if event is not None:
+                        self.finished = self._is_job_stream and closes_job_stream(event)
+                        yield event
+        finally:
+            with contextlib.suppress(Exception):
+                self._response.close()
+            self._client.close()
+
+    def close(self) -> None:
+        end_stream(self._response)
 
 
 class SpooledRealtime:
@@ -150,32 +202,30 @@ class SpooledRealtime:
             options: Realtime connection options
         """
         self._options = options
-        self._debug = options.debug or (lambda msg, data: None)
+        self._debug = debug_hook(options.debug)
 
         self._state = ConnectionState.DISCONNECTED
-        self._reconnect_attempts = 0
-        # When the current WebSocket upgrade finished. The reconnect budget
-        # resets only after the socket has stayed up (see websocket.py).
-        self._connected_at: float | None = None
-        self._reconnect_timer: threading.Timer | None = None
         self._subscriptions: dict[str, SubscriptionFilter] = {}
+        self._filters = Filters(self._subscriptions)
 
         # Event handlers
         self._event_handlers: dict[RealtimeEventType, list[EventHandler]] = {}
         self._all_events_handlers: list[GenericEventHandler] = []
         self._state_change_handlers: list[StateChangeHandler] = []
 
-        # Internal connection
-        self._ws: Any = None
-        self._sse_client: Any = None
-        self._sse_response: Any = None
-        self._http_client: Any = None
-        self._receive_thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-        self._lock = threading.Lock()
-        # True while connected to /events/jobs/{id}, which the server closes
-        # after the job's terminal status (so a clean end is not a drop).
-        self._sse_job_stream = False
+        self._connection = Connection(
+            open_link=self._open_link,
+            update_filters=self._apply_filters,
+            deliver=self._deliver,
+            set_state=lambda state: self._set_state(ConnectionState(state)),
+            gave_up=self._give_up,
+            debug=self._debug,
+            auto_reconnect=options.auto_reconnect,
+            retry_first=options.retry_first_connect,
+            max_attempts=options.max_reconnect_attempts,
+            delay=options.reconnect_delay,
+            max_delay=options.max_reconnect_delay,
+        )
         # The error that stopped reconnecting for good (e.g. a revoked token).
         self.last_error: Exception | None = None
         # Lazily created when events() is first used: the single receive thread
@@ -183,6 +233,8 @@ class SpooledRealtime:
         # by two consumers at once. It stays None for handler-only usage so
         # events are not buffered (and leaked) when nobody drains them.
         self._event_queue: queue.Queue[RealtimeEvent] | None = None
+        # reconnect() is between two connections: events() must not end there.
+        self._restarting = False
 
     @property
     def state(self) -> ConnectionState:
@@ -289,52 +341,50 @@ class SpooledRealtime:
         """
         Connect to the realtime server.
 
+        Raises when that fails, and the client stops. With ``retry_first_connect``
+        it raises as well, but goes on trying in the background (``state`` is
+        ``reconnecting`` then).
+
+        Once connected, the client stays so until :meth:`disconnect`: it reconnects
+        after every drop. Only a token or a subscription that the API rejects (401,
+        403, 404) ends it for good. The page of a proxy with such a status does not.
+
         Args:
-            filter: Optional subscription filter (for SSE)
+            filter: Optional subscription filter, the same as :meth:`subscribe`
         """
-        if self._state in (ConnectionState.CONNECTED, ConnectionState.CONNECTING):
-            return
-
-        self._set_state(ConnectionState.CONNECTING)
-
-        if self._options.type == "sse":
-            self._connect_sse(filter)
-        else:
-            self._connect_websocket()
+        if filter is not None:
+            self.subscribe(filter)
+        if not self._connection.active:
+            self.last_error = None
+        self._connection.connect()
 
     def disconnect(self) -> None:
-        """Disconnect from the realtime server."""
-        # Cancel reconnect timer
-        if self._reconnect_timer:
-            self._reconnect_timer.cancel()
-            self._reconnect_timer = None
+        """Disconnect from the realtime server and stop reconnecting.
 
-        self._stop_event.set()
-
-        if self._options.type == "sse":
-            self._disconnect_sse()
-        else:
-            self._disconnect_websocket()
-
-        self._set_state(ConnectionState.DISCONNECTED)
-        # An explicit disconnect starts a fresh reconnect budget. Auto-reconnect
-        # does not come through here, so a server that accepts and immediately
-        # closes still spends max_reconnect_attempts.
-        self._reconnect_attempts = 0
-        self._connected_at = None
-        # Subscriptions are intentionally retained so an auto-reconnect (or an
-        # explicit reconnect) restores the same queue/job filter instead of
-        # silently falling back to the unfiltered "all events" stream.
+        Subscriptions are kept, so a later :meth:`connect` restores them instead
+        of falling back to the unfiltered "all events" stream.
+        """
+        self._connection.disconnect()
+        if not self._subscriptions:
+            self._filters.clear()
 
     def reconnect(self, filter: SubscriptionFilter | None = None) -> None:
         """
         Reconnect to the server, optionally with a new filter.
 
         Args:
-            filter: Optional new subscription filter
+            filter: Optional filter that replaces all current subscriptions
         """
-        self.disconnect()
-        self.connect(filter)
+        self._restarting = True
+        try:
+            self._connection.disconnect()
+            if filter is not None:
+                self._filters.clear()
+                self._filters.add(filter)
+            self.last_error = None
+            self._connection.connect()
+        finally:
+            self._restarting = False
 
     # ─────────────────────────────────────────────────────────────────────────
     # Subscriptions
@@ -344,41 +394,47 @@ class SpooledRealtime:
         """
         Subscribe to events matching a filter.
 
+        Several subscriptions add up: an event is delivered when it matches one
+        of them. May be called before :meth:`connect`. Without any subscription
+        all events of the organization arrive.
+
         Args:
             filter: Subscription filter (queue and/or job_id)
         """
-        filter_id = self._filter_to_id(filter)
-
-        if filter_id in self._subscriptions:
+        if not self._filters.add(filter):
             return
-
-        self._subscriptions[filter_id] = filter
-
-        if self._options.type == "sse":
-            # SSE requires reconnection to change subscription
-            if self._state == ConnectionState.CONNECTED:
-                self.reconnect(filter)
-        else:
-            # WebSocket can subscribe dynamically
-            if self._state == ConnectionState.CONNECTED and self._ws:
-                self._send_ws_command(SubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+        try:
+            self._apply_filters()
+        except Exception:
+            if self._options.type == "sse":
+                self._filters.remove(filter)
+            raise
 
     def unsubscribe(self, filter: SubscriptionFilter) -> None:
         """
         Unsubscribe from events matching a filter.
 
+        After the last one is gone no events arrive until the next
+        :meth:`subscribe`.
+
         Args:
             filter: Subscription filter to remove
         """
-        filter_id = self._filter_to_id(filter)
-
-        if filter_id not in self._subscriptions:
+        if not self._filters.remove(filter):
             return
+        link = self._connection.link
+        if isinstance(link, WebSocketLink):
+            link.unsubscribe(filter)
+        # An SSE stream stays as it is; what nobody asks for is dropped here.
 
-        del self._subscriptions[filter_id]
-
-        if self._options.type == "websocket" and self._state == ConnectionState.CONNECTED:
-            self._send_ws_command(UnsubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+    def _apply_filters(self) -> None:
+        """Make the open connection carry what is subscribed to."""
+        link = self._connection.link
+        if isinstance(link, WebSocketLink):
+            link.subscribe()
+        elif link is not None and link.url != self._build_sse_url():
+            # A stream has one filter in its URL, so another one takes a new stream.
+            self._connection.replace_link()
 
     # ─────────────────────────────────────────────────────────────────────────
     # Event Generator (for iteration)
@@ -393,6 +449,12 @@ class SpooledRealtime:
         registering handlers at the same time delivers every event to both;
         neither steals frames from the other.
 
+        It connects first when that has not happened, raises when that fails, and
+        goes on over reconnects. It ends after :meth:`disconnect`, and after the last event of
+        a finished job when that job was the only subscription. When the client
+        gives up (a rejected token, ``max_reconnect_attempts`` spent) it raises
+        the reason.
+
         Example:
             >>> realtime.connect()
             >>> for event in realtime.events():
@@ -404,18 +466,29 @@ class SpooledRealtime:
             self._event_queue = queue.Queue(maxsize=10000)
         event_queue = self._event_queue
 
-        if self._state != ConnectionState.CONNECTED:
-            self.connect()
-
-        while not self._stop_event.is_set():
+        connection = self._connection
+        if not connection.active and connection.failure is None:
             try:
-                event = event_queue.get(timeout=1.0)
+                self.connect()
+            except Exception:
+                if not connection.active:
+                    raise
+                # Unreachable for now: the client goes on trying.
+
+        while True:
+            is_over = not connection.active and not self._restarting
+            try:
+                event = event_queue.get(timeout=0.0 if is_over else 0.25)
             except queue.Empty:
-                continue
+                if not is_over:
+                    continue
+                if connection.failure is not None:
+                    raise connection.failure from None
+                return
             yield event
 
     # ─────────────────────────────────────────────────────────────────────────
-    # WebSocket Implementation
+    # Opening a connection
     # ─────────────────────────────────────────────────────────────────────────
 
     def _refresh_token(self) -> None:
@@ -436,250 +509,91 @@ class SpooledRealtime:
         if token:
             self._options.token = token
 
-    def _connect_websocket(self) -> None:
-        """Connect via WebSocket."""
+    def _open_link(self) -> Any:
+        """Open one connection with the current token and filters."""
+        self._refresh_token()
+        open_link = self._open_sse if self._options.type == "sse" else self._open_websocket
+        try:
+            return open_link()
+        except AuthenticationError:
+            # The cached token may have been revoked before it expired.
+            if self._options.on_token_refused is None:
+                raise
+            refused = self._options.token
+            try:
+                self._options.on_token_refused()
+            except Exception as e:  # noqa: BLE001 - the refusal is what matters
+                self._debug(f"Could not renew the refused token: {e}", None)
+            self._refresh_token()
+            if self._options.token == refused:
+                raise
+        return open_link()
+
+    def _open_websocket(self) -> WebSocketLink:
         if not HAS_WEBSOCKETS:
             raise ImportError(
                 'websockets package required. Install with: pip install "spooled[realtime]"'
             )
-
-        self._refresh_token()
-        ws_url = self._build_ws_url()
-        self._debug(f"Connecting to WebSocket: {ws_url}", None)
-
+        url = self._build_ws_url()
+        self._debug(f"Connecting to WebSocket: {without_token(url)}", None)
         try:
-            self._ws = sync_ws.connect(ws_url)
-            self._set_state(ConnectionState.CONNECTED)
-            _mark_socket_open(self)
-            self._stop_event.clear()
-
-            # Start receive thread
-            self._receive_thread = threading.Thread(target=self._ws_receive_loop, daemon=True)
-            self._receive_thread.start()
-
-            # Resubscribe
-            self._resubscribe_all()
-
-            self._debug("WebSocket connected", None)
-
+            ws = entered(sync_ws.connect(url, close_timeout=CLOSE_SECONDS))
         except Exception as e:
             self._debug(f"WebSocket connection failed: {e}", None)
-            self._set_state(ConnectionState.DISCONNECTED)
+            error = refusal(e)
+            if error is e:
+                raise
+            raise error from e
+        link = WebSocketLink(ws, self._filters)
+        try:
+            link.subscribe()
+        except Exception:
+            link.close()
             raise
-
-    def _disconnect_websocket(self) -> None:
-        """Disconnect WebSocket."""
-        if self._ws:
-            with contextlib.suppress(Exception):
-                self._ws.close()
-            self._ws = None
-
-    def _ws_receive_loop(self) -> None:
-        """Receive messages from WebSocket (the sole reader of the socket)."""
-        while not self._stop_event.is_set() and self._ws:
-            try:
-                message = self._ws.recv(timeout=1.0)
-            except TimeoutError:
-                continue
-            except Exception as e:
-                if not self._stop_event.is_set():
-                    self._debug(f"WebSocket receive error: {e}", None)
-                    self._handle_disconnect()
-                break
-            event = self._parse_message(message)
-            if event is not None:
-                self._dispatch_event(event)
+        return link
 
     def _build_ws_url(self) -> str:
         """Build WebSocket URL."""
         ws_url = self._options.ws_url or self._options.base_url.replace("http://", "ws://").replace(
             "https://", "wss://"
         )
-        return f"{ws_url}/api/v1/ws?token={self._options.token}"
+        return f"{ws_url}/api/v1/ws?token={quote(self._options.token, safe='')}"
 
-    def _send_ws_command(self, command: SubscribeCommand | UnsubscribeCommand) -> None:
-        """Send a WebSocket command in the backend shape ``{"cmd": ...}``.
+    def _open_sse(self) -> _SseLink:
+        while True:
+            url = self._build_sse_url()
+            self._debug(f"Connecting to SSE: {url}", None)
+            link = _SseLink(url, self._options.token)
+            if url == self._build_sse_url():
+                return link
+            link.close()  # subscribe() or unsubscribe() came in between
 
-        The backend sends no ack for subscribe/unsubscribe, so this fires and
-        returns without blocking.
+    def _build_sse_url(self) -> str:
+        """The stream that carries everything subscribed to.
+
+        A stream takes one filter. For several, the stream of all events is
+        opened and the client picks out what was asked for.
         """
-        if self._ws:
-            self._ws.send(json.dumps(command.to_dict()))
-
-    def _resubscribe_all(self) -> None:
-        """Resubscribe to all subscriptions."""
-        for filter in self._subscriptions.values():
-            if self._options.type == "websocket" and self._ws:
-                self._send_ws_command(SubscribeCommand(queue=filter.queue, job_id=filter.job_id))
+        base = f"{self._options.base_url}/api/v1/events"
+        filters = list(self._subscriptions.values())
+        if len(filters) != 1:
+            return base
+        if filters[0].job_id:
+            return f"{base}/jobs/{id_segment(filters[0].job_id, 'job id')}"
+        # /events/queues/{name} carries only queue.stats; job events for a
+        # queue come from /events?queue= (API 0.1.114+).
+        if filters[0].queue:
+            return f"{base}?queue={quote(filters[0].queue, safe='')}"
+        return base
 
     # ─────────────────────────────────────────────────────────────────────────
-    # SSE Implementation
+    # Delivery
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _connect_sse(self, filter: SubscriptionFilter | None = None) -> None:
-        """Connect via SSE."""
-        if not HAS_HTTPX:
-            raise ImportError(
-                'httpx package required. Install with: pip install "spooled[realtime]"'
-            )
-
-        self._refresh_token()
-        url = self._build_sse_url(filter)
-        self._debug(f"Connecting to SSE: {url}", None)
-
-        try:
-            # SSE streams are quiet between events; httpx's default 5 s read
-            # timeout would tear down healthy connections (see realtime/sse.py).
-            self._http_client = httpx.Client(timeout=SSE_TIMEOUT)
-            # send(stream=True) keeps the response open until disconnect(); a
-            # hand-entered client.stream(...) was closed by the GC (see sse.py).
-            self._sse_response = self._http_client.send(
-                self._http_client.build_request(
-                    "GET",
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {self._options.token}",
-                        "Accept": "text/event-stream",
-                    },
-                ),
-                stream=True,
-            )
-
-            # A 401/403/429 answers with a JSON error body, which would parse as
-            # an empty stream that "ended cleanly": raise the typed error instead.
-            if not self._sse_response.is_success:
-                self._sse_response.read()
-                try:
-                    body = self._sse_response.json()
-                except Exception:
-                    body = None
-                raise create_error_from_response(
-                    self._sse_response.status_code,
-                    body,
-                    self._sse_response.headers.get("X-Request-Id"),
-                    self._sse_response.headers,
-                )
-
-            if HAS_SSE:
-                # Raw byte chunks: sseclient splits events on the blank line,
-                # which iter_lines() strips (see realtime/sse.py).
-                self._sse_client = sseclient.SSEClient(self._sse_response.iter_bytes())
-
-            self._sse_job_stream = "/events/jobs/" in url
-            self._set_state(ConnectionState.CONNECTED)
-            # _reconnect_attempts is NOT reset here: a "connected" response proves
-            # nothing (the server may close right away). The receive loop resets it
-            # when the first event arrives.
-            self._stop_event.clear()
-
-            # Start receive thread
-            self._receive_thread = threading.Thread(target=self._sse_receive_loop, daemon=True)
-            self._receive_thread.start()
-
-            self._debug("SSE connected", None)
-
-        except Exception as e:
-            self._debug(f"SSE connection failed: {e}", None)
-            self._disconnect_sse()
-            self._set_state(ConnectionState.DISCONNECTED)
-            raise
-
-    def _disconnect_sse(self) -> None:
-        """Disconnect SSE."""
-        if self._sse_response:
-            with contextlib.suppress(Exception):
-                self._sse_response.close()
-            self._sse_response = None
-
-        if self._http_client:
-            with contextlib.suppress(Exception):
-                self._http_client.close()
-            self._http_client = None
-
-        self._sse_client = None
-
-    def _sse_receive_loop(self) -> None:
-        """Receive events from SSE (the sole reader of the stream)."""
-        if not self._sse_client:
-            return
-
-        finished = False
-        try:
-            for event in self._sse_client.events():
-                if self._stop_event.is_set():
-                    return
-
-                if event.data:
-                    parsed = self._parse_sse_event(event.event, event.data)
-                    if parsed:
-                        # A delivered event proves the stream is healthy; only now
-                        # is the retry budget restored.
-                        self._reconnect_attempts = 0
-                        if self._sse_job_stream and closes_job_stream(parsed):
-                            finished = True
-                        self._dispatch_event(parsed)
-        except Exception as e:
-            if not self._stop_event.is_set():
-                self._debug(f"SSE receive error: {e}", None)
-                self._handle_disconnect()
-            return
-
-        # The stream ended without an error: the server closed it (its 30 minute
-        # cap, or the end of a job's life). Treat it like a drop, otherwise the
-        # client stays "connected" with a dead thread and delivers nothing more.
-        if self._stop_event.is_set():
-            return
-        if finished:
-            self._debug("SSE job stream finished", None)
-            self._disconnect_sse()
-            self._set_state(ConnectionState.DISCONNECTED)
-            return
-        self._debug("SSE stream closed by server", None)
-        self._handle_disconnect()
-
-    def _build_sse_url(self, filter: SubscriptionFilter | None = None) -> str:
-        """Build SSE endpoint URL."""
-        # Check subscriptions for filter
-        if not filter and self._subscriptions:
-            filter = next(iter(self._subscriptions.values()))
-
-        if filter:
-            if filter.job_id:
-                return f"{self._options.base_url}/api/v1/events/jobs/{filter.job_id}"
-            # /events/queues/{name} carries only queue.stats; job events for a
-            # queue come from /events?queue= (API 0.1.114+).
-            if filter.queue:
-                return (
-                    f"{self._options.base_url}/api/v1/events?queue={quote(filter.queue, safe='')}"
-                )
-
-        return f"{self._options.base_url}/api/v1/events"
-
-    def _parse_sse_event(self, event_type: str, data: str) -> RealtimeEvent | None:
-        """Parse SSE event.
-
-        The backend serializes each event adjacently-tagged as
-        ``{"type": "<PascalCase>", "data": {...}}`` in the SSE ``data:`` field,
-        so unwrap that envelope and deliver the inner fields verbatim rather
-        than the wrapper.
-        """
-        try:
-            payload = json.loads(data)
-        except json.JSONDecodeError:
-            return None
-
-        server_type = event_type or "message"
-        event_data = payload
-        if (
-            isinstance(payload, dict)
-            and "type" in payload
-            and isinstance(payload.get("data"), dict)
-        ):
-            server_type = payload["type"]
-            event_data = payload["data"]
-
-        server_timestamp = event_data.get("timestamp") if isinstance(event_data, dict) else None
-        return RealtimeEvent.from_server_event(server_type, event_data, timestamp=server_timestamp)
+    def _deliver(self, event: RealtimeEvent) -> None:
+        """Deliver an event of the connection if somebody asked for it."""
+        if self._filters.match(event):
+            self._dispatch_event(event)
 
     def _dispatch_event(self, event: RealtimeEvent) -> None:
         """Deliver an event to handlers and, if in use, the events() queue."""
@@ -711,25 +625,9 @@ class SpooledRealtime:
 
     def _handle_message(self, message: str) -> None:
         """Handle incoming WebSocket message (deliver to handlers + queue)."""
-        event = self._parse_message(message)
+        event = event_from_frame(message)
         if event is not None:
-            self._dispatch_event(event)
-
-    def _parse_message(self, message: str) -> RealtimeEvent | None:
-        """Parse WebSocket message to event."""
-        try:
-            data = json.loads(message)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(data, dict):
-            return None
-
-        # Events are adjacently tagged: {"type": "<PascalCase>", "data": {...}}.
-        # The backend sends no command acks, so every frame is an event.
-        msg_type = data.get("type", "")
-        return RealtimeEvent.from_server_event(
-            msg_type, data.get("data", {}), timestamp=data.get("timestamp")
-        )
+            self._deliver(event)
 
     def _emit_event(self, event: RealtimeEvent) -> None:
         """Emit event to handlers."""
@@ -744,53 +642,6 @@ class SpooledRealtime:
             with contextlib.suppress(Exception):
                 generic_handler(event)
 
-    def _handle_disconnect(self) -> None:
-        """Handle disconnection and attempt reconnect."""
-        if self._options.type == "sse":
-            self._disconnect_sse()
-        else:
-            self._disconnect_websocket()
-            # SSE restores its budget when an event arrives. WebSocket restores
-            # it only after the socket has stayed up; an immediate close counts.
-            _reset_budget_if_stable(self)
-
-        if (
-            self._options.auto_reconnect
-            and self._reconnect_attempts < self._options.max_reconnect_attempts
-        ):
-            self._schedule_reconnect()
-        else:
-            self._set_state(ConnectionState.DISCONNECTED)
-
-    def _schedule_reconnect(self) -> None:
-        """Schedule reconnection attempt."""
-        self._set_state(ConnectionState.RECONNECTING)
-        self._reconnect_attempts += 1
-
-        delay = min(
-            self._options.reconnect_delay * (2 ** (self._reconnect_attempts - 1)),
-            self._options.max_reconnect_delay,
-        )
-        delay += delay * 0.25 * random.random()
-
-        self._debug(f"Scheduling reconnect in {delay:.1f}s", None)
-
-        def do_reconnect() -> None:
-            try:
-                self.connect()
-            except Exception as e:
-                self._debug(f"Reconnect failed: {e}", None)
-                if isinstance(e, SpooledError) and not e.is_retryable():
-                    # 401/403/404...: the server rejected the token or the
-                    # subscription, so every further attempt would fail the same way.
-                    self._give_up(e)
-                    return
-                self._handle_disconnect()
-
-        self._reconnect_timer = threading.Timer(delay, do_reconnect)
-        self._reconnect_timer.daemon = True
-        self._reconnect_timer.start()
-
     def _give_up(self, error: Exception) -> None:
         """Stop reconnecting for good and tell the application why.
 
@@ -798,30 +649,27 @@ class SpooledRealtime:
         error is kept in ``last_error`` and delivered as an ``error`` event.
         """
         self.last_error = error
-        self._set_state(ConnectionState.DISCONNECTED)
-        self._dispatch_event(
-            RealtimeEvent(
-                type="error",
-                data={
-                    "message": str(error),
-                    "code": getattr(error, "code", None),
-                    "status_code": getattr(error, "status_code", None),
-                },
-                timestamp=datetime.now(timezone.utc),
-            )
-        )
+        self._dispatch_event(gave_up_event(error))
 
     @staticmethod
     def _filter_to_id(filter: SubscriptionFilter) -> str:
         """Generate unique ID for filter."""
-        return json.dumps({"queue": filter.queue, "job_id": filter.job_id}, sort_keys=True)
+        return filter_id(filter)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Context Manager
     # ─────────────────────────────────────────────────────────────────────────
 
     def __enter__(self) -> SpooledRealtime:
-        self.connect()
+        try:
+            self.connect()
+        except Exception:
+            if not self._connection.active:
+                raise
+            # It goes on trying, as ``retry_first_connect`` asks for.
+        except BaseException:
+            self.disconnect()  # nobody else can: __exit__ is not called
+            raise
         return self
 
     def __exit__(self, *args: Any) -> None:

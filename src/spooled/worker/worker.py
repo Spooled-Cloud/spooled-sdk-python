@@ -6,19 +6,45 @@ Worker runtime for processing jobs from a queue.
 
 from __future__ import annotations
 
+import atexit
+import contextvars
+import inspect
 import logging
+import math
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
+from queue import Empty, SimpleQueue
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
 from spooled._version import __version__
-from spooled.errors import ConflictError, is_lease_expired
+from spooled.errors import ConflictError
 from spooled.types.jobs import ClaimedJob, coerce_fail_error
+from spooled.utils.acks import AckOperation
+from spooled.utils.http import call_limits
+from spooled.worker._common import (
+    ACK_GRACE_SECONDS,
+    MAX_HEARTBEAT_FRACTION,
+    MIN_ANSWER_SECONDS,
+    UNSTARTED_CLAIM_ERROR,
+    Renewal,
+    Settlement,
+    Tries,
+    WarningLog,
+    claim_pause,
+    describe_exception,
+    is_coroutine_function,
+    is_refused_result,
+    is_routine,
+    is_taken_away,
+    running_for,
+    to_json_result,
+)
 from spooled.worker.types import (
     ErrorEventData,
     JobClaimedEventData,
@@ -37,25 +63,14 @@ from spooled.worker.types import (
 
 if TYPE_CHECKING:
     from spooled.client import SpooledClient
+    from spooled.types.workers import RegisterWorkerResponse
 
 logger = logging.getLogger(__name__)
 
 
-# How long stop() waits for acks that are already in flight once the shutdown
-# timeout is over, before it deregisters. Deregister does not requeue a job
-# whose lease is still live, so anything this worker claimed has to be acked
-# or failed first.
-ACK_GRACE_SECONDS = 10.0
-
-# Fail text for a claim that arrived after stop() closed intake. ``fail``
-# reschedules the job when retries remain, instead of leaving the live lease
-# in ``processing`` until it expires.
-_UNSTARTED_CLAIM_ERROR = "Worker stopped before the job started"
-
-
-@dataclass
+@dataclass(eq=False)
 class ActiveJob:
-    """Represents an active job being processed."""
+    """One execution of a claimed job."""
 
     job: ClaimedJob
     started_at: float
@@ -65,15 +80,72 @@ class ActiveJob:
     # Set by whoever acks (complete/fail) first, under the worker lock, so a
     # handler returning at the same moment as a timeout never sends both.
     settled: bool = False
-    # True while the handler thread still runs after the SDK gave up on the job
-    # (job timeout / shutdown timeout). The job was failed server-side and the
-    # slot is freed, but the thread cannot be killed, so it still counts toward
-    # concurrency until it returns.
+    # The SDK gave up on the handler (job timeout / shutdown timeout) and fails
+    # the job from another thread. The handler's thread cannot be killed: it
+    # keeps its concurrency slot until it returns.
     abandoned: bool = False
-    # Set when a heartbeat or a late ack gets 409 LEASE_EXPIRED. The thread may
-    # still be running, but this execution must not complete or fail the job:
-    # the scheduler has already given it to someone else.
+    # Set when the worker does not hold the job any more. The thread may still
+    # be running, but this execution must not complete or fail the job: the
+    # scheduler has already given it to someone else.
     lease_lost: bool = False
+    # When the lease ends, on the clock of ``time.monotonic()``. Counted from
+    # before the request that granted it, so never later than on the server.
+    lease_until: float | None = None
+    # Its thread has begun. Until then the job can still be given back.
+    started: bool = False
+
+
+class _Latch:
+    """A flag to wait for that a signal handler may use, too.
+
+    The handler runs on top of whatever its thread is doing, for example this very
+    wait. So this must not be an ``Event``, whose lock the interrupted call may hold.
+    """
+
+    def __init__(self) -> None:
+        self._is_set = False
+        self._lock = threading.Lock()
+        self._lock.acquire()
+
+    def is_set(self) -> bool:
+        return self._is_set
+
+    def set(self) -> None:
+        if not self._is_set:
+            self._is_set = True
+            self._lock.release()
+
+    def wait(self, deadline: float = math.inf) -> bool:
+        """Wait until ``deadline`` (a monotonic time).
+
+        The short waits let a signal in that another thread received.
+        """
+        while not self._is_set:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if self._lock.acquire(timeout=min(left, 0.5)):
+                self._lock.release()
+        return self._is_set
+
+
+class _Claim:
+    """A claim on the wire, and then the jobs it brought."""
+
+    def __init__(self, worker_id: str, run: _Latch) -> None:
+        self.worker_id = worker_id
+        # Which ``start()`` it belongs to (its ``_shutdown``).
+        self.run = run
+        self.sent_at = time.monotonic()
+        self.jobs: deque[ClaimedJob] = deque()
+        self.error: BaseException | None = None
+        # Registered and announced, but its thread is not started yet.
+        self.starting: ActiveJob | None = None
+        # Its thread has begun. A worker that stops before that sends no claim.
+        self.is_sent = False
+        self.answered = _Latch()
+        # Nobody waits for the answer any more.
+        self.is_abandoned = False
 
 
 class SpooledWorker:
@@ -131,7 +203,9 @@ class SpooledWorker:
             worker_type: Type identifier for this worker
             version: Version string for this worker
             metadata: Additional metadata to attach to worker
-            auto_start: Whether to start the worker automatically
+            auto_start: Start the worker in a background thread as soon as
+                ``process()`` registers the handler. Register event listeners
+                before that
         """
         self._client = client
         self._options = SpooledWorkerOptions(
@@ -152,11 +226,20 @@ class SpooledWorker:
         self._state: WorkerState = "idle"
         self._worker_id: str | None = None
         self._handler: JobHandler | None = None
+        # Jobs this worker holds and has not settled with the server yet.
         self._active_jobs: dict[str, ActiveJob] = {}
-        self._poll_timer: threading.Timer | None = None
+        # Executions whose handler thread has not returned. Each takes a slot,
+        # also after the SDK gave up on its job.
+        self._busy: set[ActiveJob] = set()
         self._worker_heartbeat_timer: threading.Timer | None = None
-        self._shutdown_event = Event()
-        self._executor: ThreadPoolExecutor | None = None
+        # Set by stop(). Every start() has its own, so that nothing of an earlier
+        # run can go on in a later one.
+        self._shutdown = _Latch()
+        self._failed_claims = 0
+        self._claim_pause = 0.0
+        self._warnings = WarningLog(logger)
+        # Jobs of a claim that is answered later than this have no lease left.
+        self._claim_timeout = float(lease_duration)
         # Re-entrant: stop() is usually called from a signal handler on the same
         # thread that runs the poll loop, which may be inside a locked section.
         self._lock = threading.RLock()
@@ -170,14 +253,18 @@ class SpooledWorker:
         # the jobs join the drain instead of being dropped.
         self._poll_in_flight = 0
         self._poll_thread_id: int | None = None
-        # Kept after stop() clears ``_worker_id``, so a claim that resumes on
-        # the poll thread (a signal handler cannot wait for itself) can still
-        # fail the job with the id that holds the lease.
-        self._registered_worker_id: str | None = None
-        self._abandoned_running = 0
+        self._claim: _Claim | None = None
         self._worker_heartbeat_stop = Event()
         # Set when stop() has fully finished, so start() can wait for it.
         self._stopped_event = Event()
+        # Set when stop() does not wait for acks any longer.
+        self._ended = Event()
+        # stop() was called while start() was still registering.
+        self._stop_requested = False
+        self._start_thread_id: int | None = None
+        self._stop_thread_id: int | None = None
+        self._auto_thread: threading.Thread | None = None
+        self._auto_error: BaseException | None = None
 
         # Event handlers
         self._event_handlers: dict[WorkerEvent, list[Callable[..., Any]]] = {}
@@ -185,10 +272,6 @@ class SpooledWorker:
         # Debug function from client
         config = client.get_config()
         self._debug = config.debug_fn
-
-        if auto_start:
-            # Defer start to allow process() to be called
-            threading.Timer(0, self.start).start()
 
     @property
     def state(self) -> WorkerState:
@@ -205,6 +288,12 @@ class SpooledWorker:
         """Get number of active jobs."""
         return len(self._active_jobs)
 
+    @property
+    def _abandoned_running(self) -> int:
+        """Handlers that still run although their job is settled or given up."""
+        with self._lock:
+            return sum(1 for a in self._busy if self._active_jobs.get(a.job.id) is not a)
+
     def process(self, handler: JobHandler) -> JobHandler:
         """
         Register job handler (decorator).
@@ -213,11 +302,28 @@ class SpooledWorker:
             >>> @worker.process
             ... def handle_job(ctx):
             ...     return {"result": "done"}
+
+        The handler runs in a thread of its own. An ``async def`` function is
+        refused with ``TypeError``: use :class:`AsyncSpooledWorker` for those.
         """
-        if self._state != "idle":
+        if self._state not in ("idle", "error", "stopped"):
             raise RuntimeError("Cannot set handler after worker has started")
+        if is_coroutine_function(handler):
+            raise TypeError(
+                "SpooledWorker cannot run an 'async def' handler; use AsyncSpooledWorker"
+            )
         self._handler = handler
+        if self._options.auto_start and self._auto_thread is None:
+            self._auto_thread = threading.Thread(target=self._run_auto_start, name="spooled-worker")
+            self._auto_thread.start()
         return handler
+
+    def _run_auto_start(self) -> None:
+        try:
+            self.start()
+        except BaseException as e:
+            self._auto_error = e
+            raise
 
     def on(
         self, event: WorkerEvent, handler: Callable[..., Any] | None = None
@@ -245,94 +351,155 @@ class SpooledWorker:
     def start(self) -> None:
         """Start the worker (blocking until it has fully stopped).
 
-        ``KeyboardInterrupt`` (Ctrl+C without a SIGINT handler) runs a graceful
-        ``stop()`` before it propagates, so the worker drains and deregisters.
+        ``KeyboardInterrupt`` (Ctrl+C without a SIGINT handler) and ``SystemExit``
+        (``sys.exit()`` in a signal handler or a listener) run a graceful ``stop()``
+        before they propagate, so the worker drains and deregisters.
+
+        Raises when the worker cannot be registered. It can be started again
+        after that, and after ``stop()``.
         """
-        if self._state != "idle":
-            raise RuntimeError(f"Cannot start worker in state: {self._state}")
+        auto = self._auto_thread
+        if auto is not None and auto is not threading.current_thread() and auto.is_alive():
+            # auto_start got here first: this call only waits, like any start().
+            auto.join()
+            if self._auto_error is not None:
+                raise self._auto_error
+            return
 
-        if not self._handler:
+        if not self._handler and self._state in ("idle", "error", "stopped"):
             raise RuntimeError("No job handler registered. Call process() first.")
-
-        self._state = "starting"
-        self._shutdown_event.clear()
-        self._stopped_event.clear()
+        with self._lock:
+            if self._state not in ("idle", "error", "stopped"):
+                raise RuntimeError(f"Cannot start worker in state: {self._state}")
+            self._state = "starting"
+            self._stop_requested = False
+            self._start_thread_id = threading.get_ident()
+            self._stop_thread_id = None
+        shutdown = self._shutdown = _Latch()
+        stopped = self._stopped_event = Event()
+        self._ended.clear()
         self._worker_heartbeat_stop.clear()
         self._intake_closed = False
         self._poll_in_flight = 0
         self._poll_thread_id = None
-        self._registered_worker_id = None
+        self._claim = None
+        self._failed_claims = 0
 
         if self._debug:
             self._debug(f"Starting worker for queue: {self._options.queue_name}", None)
 
         try:
             # Register with the API
-            registration = self._client.workers.register(
-                {
-                    "queue_name": self._options.queue_name,
-                    "hostname": self._options.hostname,
-                    # Dropped when None, so the server mints a UUID instead.
-                    "worker_id": self._options.worker_id,
-                    "worker_type": self._options.worker_type,
-                    "max_concurrency": self._options.concurrency,
-                    "metadata": self._options.metadata,
-                    "version": self._options.version,
-                }
-            )
-
+            registration = self._register_apart()
             self._worker_id = registration.id
-            self._registered_worker_id = registration.id
 
             if self._debug:
                 self._debug(f"Worker registered: {self._worker_id}", None)
 
-            # Start executor
-            self._executor = ThreadPoolExecutor(max_workers=self._options.concurrency)
-
             # Start worker heartbeat
-            heartbeat_interval = registration.heartbeat_interval_secs
-            self._schedule_worker_heartbeat(heartbeat_interval)
+            self._schedule_worker_heartbeat(registration.heartbeat_interval_secs)
 
-            # Start polling
-            self._state = "running"
+            # From here on the interpreter must not exit under running handlers:
+            # their threads are daemons, so that a hung one cannot block the exit.
+            atexit.register(self.stop)
+
+            with self._lock:
+                self._state = "running"
+                stop_requested = self._stop_requested
+            if stop_requested:
+                self.stop()
+                return
+
             self._emit(
                 "started",
                 StartedEventData(
-                    worker_id=self._worker_id,
+                    worker_id=registration.id,
                     queue_name=self._options.queue_name,
                 ),
             )
 
             # Poll loop (blocking)
             try:
-                while self._state == "running" and not self._shutdown_event.is_set():
+                while self._state == "running" and not shutdown.is_set():
                     self._poll()
-                    self._shutdown_event.wait(self._options.poll_interval)
-            except KeyboardInterrupt:
-                # Ctrl+C with no SIGINT handler installed: run the same graceful
-                # stop as a SIGTERM handler would (drain, then deregister), so
-                # the worker frees its slot instead of holding it until the
-                # server notices the missing heartbeats. The interrupt is then
-                # re-raised; a second Ctrl+C during the drain exits at once. A
-                # failing stop() is logged, not raised, so it cannot replace the
-                # interrupt.
+                    pause = self._claim_pause if self._failed_claims else 0.0
+                    shutdown.wait(time.monotonic() + max(pause, self._options.poll_interval))
+            except (KeyboardInterrupt, SystemExit) as e:
+                # Ctrl+C with no SIGINT handler installed, or a handler that calls
+                # sys.exit(): run the same graceful stop as a SIGTERM handler would
+                # (drain, then deregister). The process is about to end, and the
+                # threads of the handlers with it. The interrupt is then re-raised;
+                # a second one during the drain exits at once. A failing stop() is
+                # logged, not raised, so it cannot replace the interrupt.
                 try:
                     self.stop()
                 except Exception:
-                    logger.exception("Graceful stop after KeyboardInterrupt failed")
+                    logger.exception("Graceful stop after %s failed", type(e).__name__)
+                self._abandon_claim()
                 raise
 
             # stop() may be running on another thread: hold start() until it has
             # drained and deregistered, so callers can safely close the client
             # as soon as start() returns.
             if self.state == "stopping":
-                self._stopped_event.wait()
+                stopped.wait()
 
-        except Exception as e:
-            self._state = "error"
-            self._emit("error", ErrorEventData(error=e))
+        except BaseException as e:
+            is_current = self._shutdown is shutdown  # start() may have been called again
+            if is_current and (isinstance(e, Exception) or self._state == "starting"):
+                self._state = "error"
+                self._worker_heartbeat_stop.set()
+            if isinstance(e, Exception):
+                self._emit("error", ErrorEventData(error=e))
             raise
+        finally:
+            if self._shutdown is shutdown:
+                atexit.unregister(self.stop)
+                self._start_thread_id = None
+            # Also when start() failed: a stop() may be waiting for it.
+            stopped.set()
+
+    def _register_apart(self) -> RegisterWorkerResponse:
+        """Register, from another thread for the same reason as in ``_poll``."""
+        answered = _Latch()
+        answer: list[RegisterWorkerResponse] = []
+        errors: list[BaseException] = []
+
+        def register() -> None:
+            running_for.set(self)  # a stop() from in here must not wait for this answer
+            try:
+                answer.append(self._register(self._options.worker_id))
+            except BaseException as e:
+                errors.append(e)
+            finally:
+                answered.set()
+
+        try:
+            self._run_in_thread(contextvars.copy_context().run, register)
+            answered.wait()
+        except BaseException:
+            # The server registers the worker all the same, and would list it as healthy.
+            answered.wait(time.monotonic() + MIN_ANSWER_SECONDS)
+            for registration in answer:
+                self._deregister(registration.id)
+            raise
+        for error in errors:
+            raise error
+        return answer[0]
+
+    def _register(self, worker_id: str | None) -> RegisterWorkerResponse:
+        return self._client.workers.register(
+            {
+                "queue_name": self._options.queue_name,
+                "hostname": self._options.hostname,
+                # Dropped when None, so the server mints a UUID instead.
+                "worker_id": worker_id,
+                "worker_type": self._options.worker_type,
+                "max_concurrency": self._options.concurrency,
+                "metadata": self._options.metadata,
+                "version": self._options.version,
+            }
+        )
 
     def stop(self) -> None:
         """Stop the worker gracefully.
@@ -343,15 +510,46 @@ class SpooledWorker:
         keeps the lease alive. Only handlers still running after the timeout are
         signalled through ``ctx.signal`` and failed with "Worker shutdown timeout".
         A claim already on the wire is waited for, and its jobs join that drain.
-        Deregister does not requeue a job whose lease is still live, so a claim
-        that lands after the drain is failed (retried when retries remain)
-        instead of dropped. The worker deregisters last.
+        Jobs of a claim that is answered even later are given back, so that another
+        worker gets them. The worker deregisters last.
+
+        Called while ``start()`` is still registering, it makes the worker stop
+        as soon as that is done. Called from a job handler, or from an event
+        listener on a thread that serves a job, it returns at once, because the
+        drain waits for that very job. A second call waits for the first one.
         """
+        me = threading.get_ident()
+        from_handler = running_for.get() is self
         with self._lock:
-            if self._state != "running":
+            state = self._state
+            if state == "starting":
+                self._stop_requested = True
+            elif state == "running":
+                self._state = "stopping"
+                self._stop_thread_id = None if from_handler else me
+            elif state != "stopping":
                 return
-            self._state = "stopping"
-        self._shutdown_event.set()
+            # These threads are needed to finish the stop; they must not wait for it.
+            may_wait = not from_handler and me not in (
+                self._start_thread_id,
+                self._stop_thread_id,
+                self._poll_thread_id,
+            )
+
+        if state != "running":
+            if may_wait:
+                self._stopped_event.wait(self._options.shutdown_timeout + ACK_GRACE_SECONDS)
+            return
+        self._shutdown.set()
+        if from_handler:
+            threading.Thread(target=self._drain, name="spooled-worker-stop").start()
+        else:
+            self._drain()
+
+    def _drain(self) -> None:
+        """The work of ``stop()``: finish what is running, then deregister."""
+        with self._lock:
+            self._stop_thread_id = threading.get_ident()
         # The in-flight claim counts against the shutdown budget: once it
         # returns, only the time still left is available for its handlers.
         deadline = time.monotonic() + self._options.shutdown_timeout
@@ -360,15 +558,8 @@ class SpooledWorker:
             if self._debug:
                 self._debug("Stopping worker...", None)
 
-            # Stop polling
-            if self._poll_timer:
-                self._poll_timer.cancel()
-                self._poll_timer = None
-
             # A claim already on the wire still returns jobs this worker now
-            # holds leases for. Wait for it (unless this thread is inside the
-            # claim — a signal handler cannot wait for itself) so those jobs
-            # join the drain below.
+            # holds leases for. Wait for it so those jobs join the drain below.
             self._wait_for_inflight_poll(deadline)
 
             # Drain: job heartbeats and the worker heartbeat keep running so the
@@ -381,13 +572,15 @@ class SpooledWorker:
                 )
             self._wait_for_idle(deadline, close_intake=True)
 
-            # Whatever is still running outlived the shutdown timeout.
+            # Whatever is still running outlived the shutdown timeout. Side by
+            # side: each of these calls may wait for a server that is slow.
             for active in list(self._active_jobs.values()):
                 if self._debug:
                     self._debug(f"Force-failing job {active.job.id} due to shutdown timeout", None)
-                self._abandon_job(active, "Worker shutdown timeout")
+                self._run_in_thread(self._abandon_job, active, "Worker shutdown timeout")
             # An ack that was already in flight when the timeout hit is left to finish.
             self._wait_for_idle(time.monotonic() + ACK_GRACE_SECONDS)
+            self._ended.set()
 
             # Stop worker heartbeat
             self._worker_heartbeat_stop.set()
@@ -395,21 +588,10 @@ class SpooledWorker:
                 self._worker_heartbeat_timer.cancel()
                 self._worker_heartbeat_timer = None
 
-            # Shutdown executor
-            if self._executor:
-                self._executor.shutdown(wait=False)
-                self._executor = None
-
             # Deregister last. A live lease is left in place, so every claimed
             # job has already been completed or failed above.
             if self._worker_id:
-                try:
-                    self._client.workers.deregister(self._worker_id)
-                    if self._debug:
-                        self._debug("Worker deregistered", None)
-                except Exception as e:
-                    if self._debug:
-                        self._debug(f"Failed to deregister worker: {e}", None)
+                self._deregister(self._worker_id)
 
             self._state = "stopped"
             self._emit(
@@ -423,13 +605,30 @@ class SpooledWorker:
         finally:
             self._stopped_event.set()
 
+    def _deregister(self, worker_id: str) -> None:
+        try:
+            self._client.workers.deregister(worker_id)
+            if self._debug:
+                self._debug("Worker deregistered", None)
+        except Exception as e:
+            self._warnings.warn("Could not deregister the worker", e)
+            if self._debug:
+                self._debug(f"Failed to deregister worker: {e}", None)
+
+    def _run_in_thread(self, target: Callable[..., Any], *args: Any) -> None:
+        """Run ``target`` beside this thread, or in it when no thread can be started."""
+        try:
+            threading.Thread(target=target, args=args, daemon=True).start()
+        except RuntimeError:  # out of threads, or the interpreter is exiting
+            target(*args)
+
     def _wait_for_idle(self, deadline: float, *, close_intake: bool = False) -> None:
         """Block until no job is active or ``deadline`` (a monotonic time) passes.
 
         ``close_intake`` also closes the intake in the same locked step that
         observes the end of the wait, so a poll cannot register a job after
-        stop() decided nothing is left to drain. A claim that still returns
-        is failed in ``_process_job``.
+        stop() decided nothing is left to drain. The jobs of a claim that still
+        returns are given back.
         """
         with self._idle:
             while self._active_jobs:
@@ -443,18 +642,21 @@ class SpooledWorker:
     def _wait_for_inflight_poll(self, deadline: float) -> None:
         """Block until a claim that is already on the wire has registered its jobs.
 
-        The poll thread cannot wait for itself. That happens when ``stop()``
-        runs as a signal handler on the thread blocked in ``jobs.claim``: the
-        handler is deferred until the call returns, and the jobs are released
-        from ``_process_job`` once it sees the closed intake.
+        On the thread that polls (``stop()`` runs in a signal handler or in a
+        listener there) nobody else can start the jobs, so this does it.
 
         The wait ends at ``deadline`` (a monotonic time): a claim call that
         hangs or retries must not hold shutdown past its budget. Jobs it
-        returns later are released by ``_process_job`` (closed intake).
+        returns later are given back (closed intake).
         """
+        if self._poll_thread_id == threading.get_ident():
+            claim = self._claim
+            # An unsent one is not waited for: the signal may have come while this
+            # thread starts the other, which cannot begin before stop() returns.
+            if claim is not None and claim.is_sent and claim.answered.wait(deadline):
+                self._start_claimed(claim)
+            return
         with self._idle:
-            if self._poll_thread_id == threading.get_ident():
-                return
             while self._poll_in_flight:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -470,116 +672,210 @@ class SpooledWorker:
             if self._state != "running" or not self._worker_id:
                 return
             # Handlers abandoned after a timeout still occupy a thread.
-            available_slots = (
-                self._options.concurrency - len(self._active_jobs) - self._abandoned_running
-            )
+            available_slots = self._options.concurrency - len(self._busy)
             if available_slots <= 0:
                 return
             self._poll_in_flight += 1
             self._poll_thread_id = threading.get_ident()
-            worker_id = self._worker_id
+            claim = self._claim = _Claim(self._worker_id, self._shutdown)
 
+        # Signal handlers run on this thread. They may call stop(), which needs the
+        # answer, or raise, which would cut the connection: the server hands the jobs
+        # out all the same. So the request is made on another thread.
+        self._run_in_thread(
+            contextvars.copy_context().run, self._send_claim, claim, available_slots
+        )
+        claim.answered.wait()
+        self._start_claimed(claim)
+
+    def _send_claim(self, claim: _Claim, limit: int) -> None:
+        running_for.set(self)  # a stop() from in here must not wait for this answer
+        with self._lock:
+            claim.is_sent = self._state == "running" and claim.run is self._shutdown
         try:
-            try:
-                result = self._client.jobs.claim(
-                    {
-                        "queue_name": self._options.queue_name,
-                        "worker_id": worker_id,
-                        "limit": available_slots,
-                        "lease_duration_secs": self._options.lease_duration,
-                    }
+            if claim.is_sent:
+                claim.jobs.extend(self._ask_for_jobs(claim.worker_id, limit))
+                if claim.run is self._shutdown:
+                    self._failed_claims = 0
+        except BaseException as e:
+            claim.error = e
+        with self._lock:
+            claim.answered.set()
+            is_abandoned = claim.is_abandoned
+        if is_abandoned:
+            self._start_claimed(claim)
+
+    def _ask_for_jobs(self, worker_id: str, limit: int) -> list[ClaimedJob]:
+        # The poll loop is the retry: waiting inside the call would keep
+        # stop() waiting too.
+        with call_limits(timeout=self._claim_timeout, skip_retry=True):
+            result = self._client.jobs.claim(
+                {
+                    "queue_name": self._options.queue_name,
+                    "worker_id": worker_id,
+                    "limit": limit,
+                    "lease_duration_secs": self._options.lease_duration,
+                }
+            )
+        return result.jobs
+
+    def _abandon_claim(self) -> None:
+        """After an interrupt nobody waits for a claim that ``stop()`` could not wait for.
+
+        The intake is closed, so whoever sees its answer gives the jobs back.
+        """
+        claim = self._claim
+        if claim is None:
+            return
+        with self._lock:
+            claim.is_abandoned = True
+            is_answered = claim.answered.is_set()
+        if is_answered:
+            self._start_claimed(claim)
+
+    def _start_claimed(self, claim: _Claim) -> None:
+        """Start the jobs of an answered claim.
+
+        A listener or a signal handler that calls ``stop()`` in the middle of this
+        comes here a second time, and starts what is left before it drains.
+        """
+        error, claim.error = claim.error, None
+        if isinstance(error, Exception) and claim.run is self._shutdown:
+            self._failed_claims += 1
+            self._claim_pause = claim_pause(error, self._failed_claims, self._options.poll_interval)
+            if not is_routine(error, self._failed_claims):
+                self._report("Claiming jobs failed", error)
+        while claim.jobs or claim.starting:
+            active = claim.starting
+            if active is None:
+                active = self._register_job(claim.jobs.popleft(), claim)
+                if active is None:
+                    continue
+                claim.starting = active
+                self._emit(
+                    "job:claimed",
+                    JobClaimedEventData(job_id=active.job.id, queue_name=active.job.queue_name),
                 )
-
-                for job in result.jobs:
-                    self._process_job(job)
-
-            except Exception as e:
-                if self._debug:
-                    self._debug(f"Poll failed: {e}", None)
-                self._emit("error", ErrorEventData(error=e))
-        finally:
-            with self._lock:
+                if claim.starting is not active:
+                    continue
+            claim.starting = None
+            self._start_job(active)
+        with self._lock:
+            if self._claim is claim:
+                self._claim = None
                 self._poll_in_flight -= 1
-                if self._poll_in_flight == 0:
-                    self._poll_thread_id = None
+                self._poll_thread_id = None
                 self._idle.notify_all()
+        if error is not None and not isinstance(error, Exception):
+            raise error
 
-    def _process_job(self, job: ClaimedJob) -> None:
-        """Start processing a job."""
-        abort_event = Event()
+    def _report(self, what: str, error: Exception) -> None:
+        """Tell the application about a problem that is not a job's failure."""
+        if self._debug:
+            self._debug(f"{what}: {error}", None)
+        self._warnings.warn(what, error)
+        self._emit("error", ErrorEventData(error=error))
+
+    def _register_job(self, job: ClaimedJob, claim: _Claim) -> ActiveJob | None:
+        """Take a claimed job in, or give it back when the worker has stopped."""
         active = ActiveJob(
             job=job,
             started_at=time.time(),
-            abort_event=abort_event,
+            abort_event=Event(),
+            lease_until=claim.sent_at + self._options.lease_duration,
         )
 
+        replaced: ActiveJob | None = None
         with self._lock:
-            if self._intake_closed:
-                # stop() already ended its drain. The lease is live, and
-                # deregister will not put the job back, so fail it below.
-                release = True
-            else:
+            is_late = self._intake_closed or claim.run is not self._shutdown
+            if not is_late:
+                replaced = self._active_jobs.get(job.id)
                 self._active_jobs[job.id] = active
-                release = False
+                self._busy.add(active)
 
-        if release:
+        if is_late:
+            # stop() already ended its drain (and start() may have been called
+            # again). The lease is live, and deregister will not put the job back.
             if self._debug:
                 self._debug(f"Not starting job {job.id}: worker is stopping", None)
-            self._release_unstarted_job(job)
-            return
+            self._give_back(job, claim.worker_id)
+            return None
+        if replaced is not None:
+            # The server handed the job out again, so the older run lost its lease.
+            self._lose_lease(
+                replaced,
+                ConflictError(f"Job {job.id} was claimed again", code="LEASE_EXPIRED"),
+                "claim",
+            )
+        return active
 
-        self._emit(
-            "job:claimed",
-            JobClaimedEventData(
-                job_id=job.id,
-                queue_name=job.queue_name,
-            ),
-        )
+    def _start_job(self, active: ActiveJob) -> None:
+        """Start the heartbeat and the handler of a registered job."""
+        fraction = min(self._options.heartbeat_fraction, MAX_HEARTBEAT_FRACTION)
+        self._schedule_job_heartbeat(active, self._options.lease_duration * fraction)
 
-        # Start per-job heartbeat
-        heartbeat_interval = self._options.lease_duration * self._options.heartbeat_fraction
-        self._schedule_job_heartbeat(active, heartbeat_interval)
-
-        # Execute handler in thread pool
+        # A thread per job: there are never more than ``concurrency``, and unlike
+        # those of a pool they do not keep the process alive when they hang.
         try:
-            if self._executor:
-                self._executor.submit(self._execute_handler, active)
-        except RuntimeError:
-            # Executor was shut down between the check above and submit().
+            threading.Thread(
+                target=self._execute_handler,
+                args=(active,),
+                name=f"spooled-job-{active.job.id}",
+                daemon=True,
+            ).start()
+        except RuntimeError as e:  # out of threads, or the interpreter is exiting
+            self._report(f"Could not start job {active.job.id}", e)
+            self._abandon_job(active, UNSTARTED_CLAIM_ERROR)
             self._cleanup_job(active)
 
     def _execute_handler(self, active: ActiveJob) -> None:
         """Execute job handler."""
         job = active.job
-
-        self._emit(
-            "job:started",
-            JobStartedEventData(
-                job_id=job.id,
-                queue_name=job.queue_name,
-            ),
-        )
-
-        context = JobContext(
-            job_id=job.id,
-            queue_name=job.queue_name,
-            payload=job.payload,
-            retry_count=job.retry_count,
-            max_retries=job.max_retries,
-            signal=active.abort_event,
-        )
-
-        self._start_job_timeout(active)
+        # This thread belongs to the job, listeners it calls included.
+        running_for.set(self)
+        with self._lock:
+            # Given back just now, because stop() did not wait any longer, or lost.
+            if active.settled or active.lease_lost:
+                self._cleanup_job(active)
+                return
+            active.started = True
 
         try:
-            result = self._handler(context)  # type: ignore
-        except Exception as e:
-            # The handler threw: always report it, even when stop() was requested
-            # meanwhile (the abort signal is only a hint to stop early).
-            self._fail_job(active, str(e))
-        else:
-            # Likewise a handler that returned must be completed, never dropped.
-            self._complete_job(active, result)
+            self._emit(
+                "job:started",
+                JobStartedEventData(
+                    job_id=job.id,
+                    queue_name=job.queue_name,
+                ),
+            )
+
+            context = JobContext(
+                job_id=job.id,
+                queue_name=job.queue_name,
+                payload=job.payload,
+                retry_count=job.retry_count,
+                max_retries=job.max_retries,
+                signal=active.abort_event,
+            )
+
+            try:
+                self._start_job_timeout(active)
+                result = self._handler(context)  # type: ignore[misc]
+                if inspect.isawaitable(result):
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    raise TypeError(
+                        "The handler returned a coroutine; use AsyncSpooledWorker for async handlers"
+                    )
+            except BaseException as e:
+                # The handler threw: always report it, even when stop() was requested
+                # meanwhile (the abort signal is only a hint to stop early). A
+                # SystemExit ends only this thread, so it is a failure like others.
+                logger.error("Job %s failed in its handler", job.id, exc_info=e)
+                self._fail_job(active, describe_exception(e))
+            else:
+                # Likewise a handler that returned must be completed, never dropped.
+                self._complete_job(active, result)
         finally:
             self._cleanup_job(active)
 
@@ -598,6 +894,7 @@ class SpooledWorker:
 
     def _on_job_timeout(self, active: ActiveJob) -> None:
         """The handler ran past the job's ``timeout_seconds``: stop extending its lease."""
+        running_for.set(self)  # as in _send_job_heartbeat
         if self._debug:
             self._debug(
                 f"Job {active.job.id} exceeded its {active.job.timeout_seconds}s timeout", None
@@ -610,55 +907,61 @@ class SpooledWorker:
         A thread cannot be killed, so ``ctx.signal`` is set (handlers that watch
         it stop early) and the handler's eventual return value is dropped: the
         job is failed here and no longer owned by this execution. The slot stays
-        counted in ``_abandoned_running`` until the thread really returns.
+        taken until the thread really returns.
         """
+        with self._lock:
+            worker_id = self._claim_settlement(active)
+            # Before the signal: the handler may return while ``fail`` is on the
+            # wire, and must find out then that the job is not its own any more.
+            active.abandoned = worker_id is not None
+            never_ran = not active.started
         active.abort_event.set()
-        worker_id = self._claim_settlement(active)
         if worker_id is None:
             return  # the handler already returned; its own ack is in flight
-        self._send_fail(active, worker_id, reason)
-        with self._lock:
-            if self._active_jobs.get(active.job.id) is active:
-                del self._active_jobs[active.job.id]
-            if not active.abandoned:
-                active.abandoned = True
-                self._abandoned_running += 1
-            if active.heartbeat_timer:
-                active.heartbeat_timer.cancel()
-            if active.timeout_timer:
-                active.timeout_timer.cancel()
-            self._idle.notify_all()
+        try:
+            if never_ran:
+                self._send_fail(active, worker_id, UNSTARTED_CLAIM_ERROR, never_ran=True)
+            else:
+                self._send_fail(active, worker_id, reason)
+        finally:
+            self._forget_job(active)
 
-    def _release_unstarted_job(self, job: ClaimedJob) -> None:
-        """Fail a claimed job whose handler is not going to run.
-
-        ``fail`` reschedules when ``retry_count < max_retries`` and dead-letters
-        otherwise — the same rule as a handler nack — so the row does not stay
-        ``processing`` until the lease expires.
-        """
-        worker_id = self._worker_id or self._registered_worker_id
-        if not worker_id:
-            if self._debug:
-                self._debug(f"Cannot release job {job.id}: worker id is unknown", None)
-            return
-        error_message = coerce_fail_error(_UNSTARTED_CLAIM_ERROR)
+    def _give_back(self, job: ClaimedJob, worker_id: str) -> None:
+        """Return a claimed job that was never taken in."""
+        error_message = coerce_fail_error(UNSTARTED_CLAIM_ERROR)
         params: dict[str, Any] = {"worker_id": worker_id, "error": error_message}
         if job.lease_id is not None:
             params["lease_id"] = job.lease_id
         try:
             self._client.jobs.fail(job.id, params)
         except Exception as e:
-            if self._debug:
-                self._debug(f"Failed to release job {job.id}: {e}", None)
-            self._emit("error", ErrorEventData(error=e))
+            self._report(f"Could not give job {job.id} back", e)
             return
+        self._emit_failed(job, error_message, will_retry=self._revive(job))
+
+    def _revive(self, job: ClaimedJob) -> bool:
+        """After the ``fail`` of a job that never ran: whether it will run again.
+
+        The API has no call that only gives a job back. ``fail`` reschedules one
+        that has retries left and dead-letters any other; a retry fetches it back.
+        """
+        if job.retry_count < job.max_retries:
+            return True
+        try:
+            self._client.jobs.retry(job.id)
+        except Exception as e:
+            self._report(f"Could not fetch job {job.id} back from the dead letter queue", e)
+            return False
+        return True
+
+    def _emit_failed(self, job: ClaimedJob, error_message: str, *, will_retry: bool) -> None:
         self._emit(
             "job:failed",
             JobFailedEventData(
                 job_id=job.id,
                 queue_name=job.queue_name,
                 error=error_message,
-                will_retry=job.retry_count < job.max_retries,
+                will_retry=will_retry,
             ),
         )
 
@@ -684,6 +987,76 @@ class SpooledWorker:
             active.settled = True
             return worker_id
 
+    def _lease_left(self, active: ActiveJob) -> float:
+        """Seconds until the lease ends as far as this worker knows."""
+        if active.lease_until is None:
+            active.lease_until = time.monotonic() + self._options.lease_duration
+        return active.lease_until - time.monotonic()
+
+    def _deliver(self, tries: Tries, call: Callable[..., Any], *args: Any) -> float | None:
+        """Send a heartbeat or an ack until it is answered, on threads of their own.
+
+        Returns when the request was sent that got through, or None: then
+        ``tries.error`` says why none did.
+        """
+        answers: SimpleQueue[tuple[float, Exception | None]] = SimpleQueue()
+
+        def send(sent_at: float) -> None:
+            error: Exception | None = None
+            try:
+                with call_limits(timeout=math.inf, skip_retry=True):
+                    call(*args)
+            except Exception as e:
+                error = e
+            except BaseException as e:
+                error = RuntimeError(describe_exception(e))
+            answers.put((sent_at, error))
+
+        while True:
+            if tries.is_due():
+                self._run_in_thread(contextvars.copy_context().run, send, tries.sent_at)
+            wait = tries.wait()
+            if wait is None:
+                return None
+            try:
+                sent_at, error = answers.get(timeout=wait)
+            except Empty:
+                continue
+            if error is None:
+                return sent_at
+            if not tries.failed(error):
+                return None
+
+    def _settle(
+        self,
+        active: ActiveJob,
+        operation: AckOperation,
+        params: dict[str, Any],
+    ) -> Exception | None:
+        """Report the end of a job for as long as its lease may last.
+
+        The job's heartbeat goes on meanwhile. Returns None once the server has
+        recorded it, or the error that ended the tries; when that is a lost lease,
+        ``active.lease_lost`` is set.
+        """
+        job = active.job
+        if job.lease_id is not None:
+            params["lease_id"] = job.lease_id
+
+        def on_error(error: Exception) -> None:
+            if self._debug:
+                self._debug(f"Try to {operation} job {job.id} failed: {error}", None)
+
+        lease = self._options.lease_duration
+        tries = Settlement(active, lease, operation, self._ended.is_set, on_error)
+        send = getattr(self._client.jobs, operation)
+        if self._deliver(tries, send, job.id, params) is not None or tries.is_proven():
+            return None
+        error = tries.error
+        if error is not None and is_taken_away(error):
+            self._lose_lease(active, error, operation)
+        return error
+
     def _complete_job(self, active: ActiveJob, result: dict[str, Any] | None) -> bool:
         """Complete an active execution only while it still owns the job slot."""
         job = active.job
@@ -691,28 +1064,16 @@ class SpooledWorker:
         if worker_id is None:
             return False
         try:
-            with self._lock:
-                # Lost between the claim above and this send.
-                if active.lease_lost:
-                    return False
-            params: dict[str, Any] = {
-                "worker_id": worker_id,
-                "result": result,
-            }
-            if job.lease_id is not None:
-                params["lease_id"] = job.lease_id
-            try:
-                self._client.jobs.complete(job.id, params)
-            except ConflictError as e:
-                if is_lease_expired(e):
-                    self._lose_lease(active, e, "complete")
-                    return False
-                # The ack is retried on network errors; if the first attempt had
-                # actually landed, the server answers the replay with 409
-                # "Job is already completed" -- that is success, not a failure.
-                if "already completed" not in e.message.lower():
-                    raise
-
+            plain = to_json_result(result)
+        except Exception as e:
+            # Unreported, the job would run again to the same end until its
+            # retries are used up, and nobody would learn why.
+            reason = f"The job result cannot be written as JSON: {describe_exception(e)}"
+            logger.error("Job %s: %s", job.id, reason)
+            self._send_fail(active, worker_id, reason)
+            return False
+        error = self._settle(active, "complete", {"worker_id": worker_id, "result": plain})
+        if error is None:
             self._emit(
                 "job:completed",
                 JobCompletedEventData(
@@ -722,12 +1083,16 @@ class SpooledWorker:
                 ),
             )
             return True
-
-        except Exception as e:
-            if self._debug:
-                self._debug(f"Failed to complete job {job.id}: {e}", None)
-            self._emit("error", ErrorEventData(error=e))
+        if active.lease_lost:
             return False
+        self._report(f"Could not complete job {job.id}", error)
+        if is_refused_result(error):
+            self._send_fail(
+                active,
+                worker_id,
+                f"The server did not accept the job result: {describe_exception(error)}",
+            )
+        return False
 
     def _fail_job(self, active: ActiveJob, error_message: str) -> bool:
         """Fail an active execution only while it still owns the job slot."""
@@ -736,71 +1101,49 @@ class SpooledWorker:
             return False
         return self._send_fail(active, worker_id, error_message)
 
-    def _send_fail(self, active: ActiveJob, worker_id: str, error_message: str) -> bool:
+    def _send_fail(
+        self, active: ActiveJob, worker_id: str, error_message: str, *, never_ran: bool = False
+    ) -> bool:
         """Send ``fail`` for an execution whose settlement was already claimed."""
-        job = active.job
-        will_retry = job.retry_count < job.max_retries
-        # The API rejects empty or over-long failure text with 400, which would
-        # leave the job processing until its lease expired.
+        # The API needs a text. Without one the job would stay processing until
+        # its lease expired.
         error_message = coerce_fail_error(error_message)
-        try:
-            with self._lock:
-                # Lost between the claim above and this send.
-                if active.lease_lost:
-                    return False
-            params: dict[str, Any] = {
-                "worker_id": worker_id,
-                "error": error_message,
-            }
-            if job.lease_id is not None:
-                params["lease_id"] = job.lease_id
-            try:
-                self._client.jobs.fail(job.id, params)
-            except ConflictError as e:
-                if is_lease_expired(e):
-                    self._lose_lease(active, e, "fail")
-                    return False
-                raise
-
-            self._emit(
-                "job:failed",
-                JobFailedEventData(
-                    job_id=job.id,
-                    queue_name=job.queue_name,
-                    error=error_message,
-                    will_retry=will_retry,
-                ),
-            )
+        error = self._settle(active, "fail", {"worker_id": worker_id, "error": error_message})
+        if error is None:
+            job = active.job
+            will_retry = self._revive(job) if never_ran else job.retry_count < job.max_retries
+            self._emit_failed(job, error_message, will_retry=will_retry)
             return True
+        if not active.lease_lost:
+            self._report(f"Could not fail job {active.job.id}", error)
+        return False
 
-        except Exception as e:
-            if self._debug:
-                self._debug(f"Failed to fail job {job.id}: {e}", None)
-            self._emit("error", ErrorEventData(error=e))
-            return False
-
-    def _cleanup_job(self, active: ActiveJob) -> None:
-        """Clean up only the exact execution that finished."""
+    def _forget_job(self, active: ActiveJob) -> None:
+        """The job is settled with the server, or lost: stop its timers."""
         with self._lock:
             if self._active_jobs.get(active.job.id) is active:
                 del self._active_jobs[active.job.id]
-            if active.abandoned:
-                # The handler thread is finally back: free its concurrency slot.
-                active.abandoned = False
-                self._abandoned_running = max(0, self._abandoned_running - 1)
             if active.heartbeat_timer:
                 active.heartbeat_timer.cancel()
             if active.timeout_timer:
                 active.timeout_timer.cancel()
             self._idle.notify_all()
 
+    def _cleanup_job(self, active: ActiveJob) -> None:
+        """The handler's thread is done with this exact execution."""
+        with self._lock:
+            self._busy.discard(active)
+            # The thread that gave up on the handler forgets the job, once its
+            # ``fail`` is through: stop() must not deregister before that.
+            if not active.abandoned:
+                self._forget_job(active)
+
     def _lose_lease(self, active: ActiveJob, error: Exception, operation: str) -> None:
-        """Stop this execution after 409 ``LEASE_EXPIRED``.
+        """Stop this execution: another worker may have the job already.
 
         A thread cannot be killed, so ``ctx.signal`` is set (handlers that
         watch it stop early) and further heartbeats are cancelled. The handler's
-        eventual return value is dropped: the row is already back to pending,
-        or another worker holds the lease.
+        eventual return value is dropped.
         """
         with self._lock:
             if active.lease_lost:
@@ -813,6 +1156,7 @@ class SpooledWorker:
                 active.timeout_timer.cancel()
                 active.timeout_timer = None
         active.abort_event.set()
+        self._warnings.warn(f"Lost the lease of job {active.job.id}", error)
         if self._debug:
             self._debug(f"Lost lease for job {active.job.id} during {operation}: {error}", None)
         self._emit(
@@ -826,84 +1170,94 @@ class SpooledWorker:
             ),
         )
 
-    def _schedule_job_heartbeat(self, active: ActiveJob, interval: float) -> None:
-        """Schedule heartbeats bound to one immutable execution."""
-        job = active.job
+    def _schedule_job_heartbeat(
+        self, active: ActiveJob, interval: float, delay: float | None = None
+    ) -> None:
+        """Renew the lease after ``delay``, then every ``interval`` seconds.
 
-        def send_heartbeat() -> None:
-            try:
-                with self._lock:
-                    worker_id = self._worker_id
-                    if (
-                        active.lease_lost
-                        or active.settled
-                        or self._active_jobs.get(job.id) is not active
-                        or not worker_id
-                    ):
-                        return
-                params: dict[str, Any] = {
-                    "worker_id": worker_id,
-                    "lease_duration_secs": self._options.lease_duration,
-                }
-                if job.lease_id is not None:
-                    params["lease_id"] = job.lease_id
-                self._client.jobs.heartbeat(job.id, params)
-            except Exception as e:
-                if is_lease_expired(e):
-                    # Do not schedule another beat: the lease is gone.
-                    self._lose_lease(active, e, "heartbeat")
-                    return
-                if self._debug:
-                    self._debug(f"Job heartbeat failed for {job.id}: {e}", None)
-                self._emit("error", ErrorEventData(error=e))
-
-            timer = threading.Timer(interval, send_heartbeat)
-            timer.daemon = True
-            with self._lock:
-                if (
-                    not active.lease_lost
-                    and not active.settled
-                    and self._active_jobs.get(job.id) is active
-                ):
-                    active.heartbeat_timer = timer
-                    timer.start()
-
-        timer = threading.Timer(interval, send_heartbeat)
+        Without a delay the first interval counts from the claim, as the lease does:
+        the answer to the claim may have taken a while. The heartbeats are bound to
+        one immutable execution.
+        """
+        left = self._lease_left(active)
+        if delay is None:
+            delay = max(0.0, left - self._options.lease_duration + interval)
+        timer = threading.Timer(delay, partial(self._send_job_heartbeat, active, interval))
         timer.daemon = True
         with self._lock:
-            if self._active_jobs.get(job.id) is active:
-                active.heartbeat_timer = timer
+            if active.lease_lost or self._active_jobs.get(active.job.id) is not active:
+                return
+            active.heartbeat_timer = timer
+            try:
                 timer.start()
+            except RuntimeError as e:  # out of threads, or the interpreter is exiting
+                self._warnings.warn("Could not schedule a job heartbeat", e)
+
+    def _send_job_heartbeat(self, active: ActiveJob, interval: float) -> None:
+        running_for.set(self)  # a stop() from a listener must not hold the renewals up
+        job = active.job
+        lease = self._options.lease_duration
+        with self._lock:
+            worker_id = self._worker_id
+            if active.lease_lost or self._active_jobs.get(job.id) is not active or not worker_id:
+                return
+        params: dict[str, Any] = {"worker_id": worker_id, "lease_duration_secs": lease}
+        if job.lease_id is not None:
+            params["lease_id"] = job.lease_id
+
+        def is_over() -> bool:
+            return active.lease_lost or self._active_jobs.get(job.id) is not active
+
+        def on_error(error: Exception) -> None:
+            self._report(f"Could not renew the lease of job {job.id}", error)
+
+        self._lease_left(active)  # the lease runs from now on when it is unknown
+        tries = Renewal(active, lease, interval, is_over, on_error)
+        sent_at = self._deliver(tries, self._client.jobs.heartbeat, job.id, params)
+        if sent_at is not None:
+            active.lease_until = sent_at + lease
+            self._schedule_job_heartbeat(
+                active, interval, max(0.0, sent_at + interval - time.monotonic())
+            )
+            return
+        # Once the job's ack is on its way, that may be what ended the lease, and
+        # its answer decides. There is nothing left to renew either way.
+        if not is_over() and not active.settled and tries.error is not None:
+            self._lose_lease(active, tries.error, "heartbeat")
 
     def _schedule_worker_heartbeat(self, interval: float) -> None:
         """Schedule worker heartbeat (it keeps running while stop() drains)."""
 
         def send_heartbeat() -> None:
-            if self._worker_heartbeat_stop.is_set() or not self._worker_id:
+            running_for.set(self)  # as in _send_job_heartbeat
+            worker_id = self._worker_id
+            if self._worker_heartbeat_stop.is_set() or not worker_id:
                 return
 
             try:
-                self._client.workers.heartbeat(
-                    self._worker_id,
-                    {
-                        "current_jobs": len(self._active_jobs) + self._abandoned_running,
-                        "status": "healthy",
-                    },
-                )
+                # The next beat is the retry.
+                with call_limits(timeout=math.inf, skip_retry=True):
+                    self._client.workers.heartbeat(
+                        worker_id,
+                        {
+                            "current_jobs": len(self._active_jobs) + self._abandoned_running,
+                            "status": "healthy",
+                        },
+                    )
             except Exception as e:
-                if self._debug:
-                    self._debug(f"Worker heartbeat failed: {e}", None)
-                self._emit("error", ErrorEventData(error=e))
+                self._report("The worker heartbeat failed", e)
 
             # Reschedule
             if not self._worker_heartbeat_stop.is_set():
-                self._worker_heartbeat_timer = threading.Timer(interval, send_heartbeat)
-                self._worker_heartbeat_timer.daemon = True
-                self._worker_heartbeat_timer.start()
+                self._schedule_worker_heartbeat(interval)
 
-        self._worker_heartbeat_timer = threading.Timer(interval, send_heartbeat)
-        self._worker_heartbeat_timer.daemon = True
-        self._worker_heartbeat_timer.start()
+        timer = threading.Timer(interval, send_heartbeat)
+        timer.daemon = True
+        self._worker_heartbeat_timer = timer
+        try:
+            timer.start()
+        except RuntimeError as e:  # out of threads, or the interpreter is exiting
+            self._warnings.warn("Could not schedule the worker heartbeat", e)
 
     def _emit(self, event: WorkerEvent, data: Any) -> None:
         """Emit an event to handlers."""
@@ -912,5 +1266,6 @@ class SpooledWorker:
             try:
                 handler(data)
             except Exception as e:
+                self._warnings.warn(f"A listener for {event} failed", e)
                 if self._debug:
                     self._debug(f"Event handler error for {event}: {e}", None)

@@ -200,11 +200,11 @@ class TestRetryBehavior:
             request_times.append(time.time())
 
             if call_count == 1:
-                # First call: rate limited with 50ms retry after
+                # First call: rate limited, come back in a second
                 return httpx.Response(
                     429,
                     json={"message": "rate limited"},
-                    headers={"Retry-After": "0.05"},
+                    headers={"Retry-After": "1"},
                 )
             return httpx.Response(200, json=[])
 
@@ -219,6 +219,8 @@ class TestRetryBehavior:
             client.jobs.list()
 
             assert call_count == 2
+            # Longer than max_delay: the server's word counts.
+            assert request_times[1] - request_times[0] >= 0.95
 
 
 class TestLargePayloads:
@@ -392,7 +394,7 @@ class TestErrorMessageParsing:
         with SpooledClient(api_key=API_KEY, base_url=BASE_URL) as client:
             with pytest.raises(ServerError) as exc_info:
                 client.jobs.list()
-            assert exc_info.value.message == "Unknown error"
+            assert exc_info.value.message == "HTTP 500 Internal Server Error"
 
 
 class TestClientLifecycle:

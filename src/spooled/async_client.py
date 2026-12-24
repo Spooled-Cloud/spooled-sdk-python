@@ -17,7 +17,7 @@ from spooled.config import (
     resolve_config,
     validate_config,
 )
-from spooled.errors import AuthenticationError
+from spooled.errors import AuthenticationError, UnsupportedOperationError
 from spooled.resources.admin import AsyncAdminResource
 from spooled.resources.api_keys import AsyncApiKeysResource
 from spooled.resources.auth import AsyncAuthResource
@@ -254,7 +254,12 @@ class AsyncSpooledClient:
         """
         Get gRPC client (lazy-loaded).
 
-        The gRPC client is created on first access.
+        The gRPC client is created on first access, from ``grpc_address``,
+        ``grpc_use_tls``, ``grpc_root_certificates`` and ``timeout`` of this
+        client. It needs an API key.
+
+        It is the synchronous one: its calls block. In async code run them in a
+        thread, ``await asyncio.to_thread(client.grpc.queue.get_queue_stats, "q")``.
 
         Example:
             >>> job = client.grpc.queue.enqueue(
@@ -263,6 +268,11 @@ class AsyncSpooledClient:
             ... )
         """
         if self._grpc is None:
+            if not self._config.api_key:
+                raise UnsupportedOperationError(
+                    "The gRPC API takes an API key, not an access token. "
+                    "Create the client with api_key=... to use client.grpc"
+                )
             try:
                 from spooled.grpc.client import SpooledGrpcClient
             except ImportError as e:
@@ -270,21 +280,14 @@ class AsyncSpooledClient:
                     'gRPC package required. Install with: pip install "spooled[grpc]"'
                 ) from e
 
-            # Use the configured gRPC address (default: grpc.spooled.cloud:443, as in
-            # the docs and the other SDKs). It is a different host/port from the REST
-            # API, so it must not be derived from base_url; self-hosted servers set
-            # ``grpc_address`` explicitly. TLS is auto-detected: on unless the host
-            # is localhost.
-            grpc_address = self._config.grpc_address
-
-            # Get API key or token for auth
-            api_key = self._config.api_key
-            if not api_key and self._config.access_token:
-                api_key = self._config.access_token
-
+            # A different host and port from the REST API, so it is not derived from
+            # base_url (default: grpc.spooled.cloud:443, as in the other SDKs).
             self._grpc = SpooledGrpcClient(
-                address=grpc_address,
-                api_key=api_key or "",
+                address=self._config.grpc_address,
+                api_key=self._config.api_key,
+                use_tls=self._config.grpc_use_tls,
+                root_certificates=self._config.grpc_root_certificates,
+                timeout=self._config.timeout,
             )
 
         return self._grpc
@@ -293,12 +296,19 @@ class AsyncSpooledClient:
         self,
         type: Literal["websocket", "sse"] = "websocket",
         auto_reconnect: bool = True,
-        max_reconnect_attempts: int = 10,
+        max_reconnect_attempts: int | None = None,
         reconnect_delay: float = 1.0,
         max_reconnect_delay: float = 30.0,
+        retry_first_connect: bool = False,
     ) -> SpooledRealtime:
         """
         Create a unified realtime client.
+
+        The client it returns is the synchronous one: it calls your handlers on a
+        background thread, and its methods block. Call those that wait for the
+        network through a thread (``await asyncio.to_thread(realtime.connect)``),
+        or use :class:`~spooled.realtime.AsyncWebSocketClient` or
+        :class:`~spooled.realtime.AsyncSSEClient`.
 
         The realtime client provides a common interface for both WebSocket
         and SSE connections, matching the Node.js SDK API.
@@ -306,9 +316,12 @@ class AsyncSpooledClient:
         Args:
             type: Connection type ('websocket' or 'sse')
             auto_reconnect: Whether to automatically reconnect on disconnect
-            max_reconnect_attempts: Maximum reconnection attempts
+            max_reconnect_attempts: Failed attempts in a row after which the client
+                gives up. By default it goes on until ``disconnect()``
             reconnect_delay: Base delay between reconnection attempts (seconds)
             max_reconnect_delay: Maximum delay between reconnection attempts
+            retry_first_connect: Go on trying in the background when the first
+                ``connect()`` fails. Otherwise it raises and the client stops
 
         Returns:
             SpooledRealtime client instance
@@ -342,12 +355,22 @@ class AsyncSpooledClient:
         token = await self.get_jwt_token()
         loop = asyncio.get_running_loop()
 
-        def token_provider() -> str:
+        def is_on_loop() -> bool:
             try:
-                on_loop = asyncio.get_running_loop() is loop
+                return asyncio.get_running_loop() is loop
             except RuntimeError:
-                on_loop = False
-            if on_loop:
+                return False
+
+        def on_token_refused() -> None:
+            if is_on_loop():
+                self._cached_jwt = None  # the next realtime() call mints a new one
+                return
+            asyncio.run_coroutine_threadsafe(self.get_jwt_token(force_refresh=True), loop).result(
+                30
+            )
+
+        def token_provider() -> str:
+            if is_on_loop():
                 # connect() called from async code: blocking on a coroutine of this
                 # very loop would deadlock, so reuse the newest token minted so far.
                 return self._cached_jwt or self._config.access_token or token
@@ -362,10 +385,12 @@ class AsyncSpooledClient:
             max_reconnect_attempts=max_reconnect_attempts,
             reconnect_delay=reconnect_delay,
             max_reconnect_delay=max_reconnect_delay,
+            retry_first_connect=retry_first_connect,
             debug=self._config.debug_fn,
             # Each (re)connect on a background thread mints a token via the cached
             # exchange, so long-lived streams survive JWT expiry.
             token_provider=token_provider,
+            on_token_refused=on_token_refused,
         )
 
         return SpooledRealtime(options)
@@ -389,8 +414,9 @@ class AsyncSpooledClient:
         merged with the current configuration.
 
         Args:
-            api_key: Override API key
-            access_token: Override access token
+            api_key: Override API key. Replaces the current access and refresh token too
+            access_token: Override access token. Replaces the current API key and
+                refresh token too
             refresh_token: Override refresh token
             admin_key: Override admin key
             base_url: Override base URL
@@ -447,7 +473,7 @@ class AsyncSpooledClient:
         """
         # A user-supplied access token is used as-is, renewed only when we can.
         if self._config.access_token:
-            await self._refresh_static_token_if_due()
+            await self._refresh_static_token_if_due(force=force_refresh)
             return self._config.access_token
 
         if not self._config.api_key:
@@ -466,13 +492,13 @@ class AsyncSpooledClient:
             self._cached_jwt_exp = decode_jwt_exp(response.access_token)
             return self._cached_jwt
 
-    async def _refresh_static_token_if_due(self) -> None:
+    async def _refresh_static_token_if_due(self, *, force: bool = False) -> None:
         """Renew a configured access token that is about to expire (needs a refresh token)."""
         config = self._config
         if not (config.access_token and config.refresh_token and config.auto_refresh_token):
             return
         exp = decode_jwt_exp(config.access_token)
-        if exp is not None and jwt_needs_refresh(exp, time.time()):
+        if force or (exp is not None and jwt_needs_refresh(exp, time.time())):
             await self._http.refresh_now()
 
     async def _refresh_access_token(self) -> str:

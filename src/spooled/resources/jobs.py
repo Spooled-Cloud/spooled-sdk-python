@@ -35,10 +35,18 @@ from spooled.types.jobs import (
     RetryDlqParams,
     RetryDlqResponse,
 )
+from spooled.utils.path import id_segment
 
 if TYPE_CHECKING:
     from spooled.utils.async_http import AsyncHttpClient
     from spooled.utils.http import HttpClient
+
+
+def _create_body(params: CreateJobParams) -> dict[str, Any]:
+    body: dict[str, Any] = params.model_dump(exclude_none=True, exclude_unset=True, mode="json")
+    # ``None`` is a payload like any other JSON value, not a missing one.
+    body.setdefault("payload", None)
+    return body
 
 
 class DlqResource:
@@ -125,9 +133,7 @@ class JobsResource(BaseResource):
         """Create a new job."""
         if isinstance(params, dict):
             params = CreateJobParams.model_validate(params)
-        data = self._http.post(
-            "/jobs", params.model_dump(exclude_none=True, exclude_unset=True, mode="json")
-        )
+        data = self._http.post("/jobs", _create_body(params))
         return CreateJobResponse.model_validate(data)
 
     def create_and_get(self, params: CreateJobParams | dict[str, Any]) -> Job:
@@ -153,7 +159,7 @@ class JobsResource(BaseResource):
 
     def get(self, job_id: str) -> Job:
         """Get a job by ID."""
-        data = self._http.get(f"/jobs/{job_id}")
+        data = self._http.get(f"/jobs/{id_segment(job_id, 'job id')}")
         return Job.model_validate(data)
 
     def history(
@@ -169,7 +175,7 @@ class JobsResource(BaseResource):
             params = JobHistoryParams.model_validate(params)
         query_params = params.model_dump(exclude_none=True) if params else None
         data, headers = self._http.get(
-            f"/jobs/{job_id}/history", params=query_params, with_headers=True
+            f"/jobs/{id_segment(job_id, 'job id')}/history", params=query_params, with_headers=True
         )
         return Page(
             (JobHistoryEvent.model_validate(item) for item in data),
@@ -178,21 +184,23 @@ class JobsResource(BaseResource):
 
     def cancel(self, job_id: str) -> None:
         """Cancel a pending or scheduled job."""
-        self._http.delete(f"/jobs/{job_id}")
+        self._http.delete(f"/jobs/{id_segment(job_id, 'job id')}")
 
     def retry(self, job_id: str) -> Job:
         """Retry a failed or dead-lettered job."""
-        data = self._http.post(f"/jobs/{job_id}/retry")
+        data = self._http.post(f"/jobs/{id_segment(job_id, 'job id')}/retry")
         return Job.model_validate(data)
 
     def boost_priority(self, job_id: str, priority: int) -> BoostPriorityResponse:
         """Boost job priority."""
-        data = self._http.put(f"/jobs/{job_id}/priority", {"priority": priority})
+        data = self._http.put(
+            f"/jobs/{id_segment(job_id, 'job id')}/priority", {"priority": priority}
+        )
         return BoostPriorityResponse.model_validate(data)
 
-    def get_stats(self) -> JobStats:
-        """Get job statistics."""
-        data = self._http.get("/jobs/stats")
+    def get_stats(self, queue_name: str | None = None) -> JobStats:
+        """Get job statistics, of one queue or of the whole organization."""
+        data = self._http.get("/jobs/stats", params={"queue_name": queue_name})
         return JobStats.model_validate(data)
 
     def batch_status(self, job_ids: builtins.list[str]) -> builtins.list[BatchJobStatus]:
@@ -221,37 +229,60 @@ class JobsResource(BaseResource):
         return ClaimJobsResponse.model_validate(data)
 
     def complete(
-        self, job_id: str, params: CompleteJobParams | dict[str, Any]
+        self,
+        job_id: str,
+        params: CompleteJobParams | dict[str, Any],
     ) -> CompleteJobResponse:
         """Complete a job (worker ack).
 
-        Lease-fenced on the server, so a network error, timeout or 5xx is retried
-        (a replay of an already-landed ack answers 409 instead of acting twice).
+        Lease-fenced on the server, so a network error, timeout or 5xx is retried,
+        also while the circuit breaker is open. When the answer to a try got lost,
+        the refusal of the next one counts as success.
         """
         if isinstance(params, dict):
             params = CompleteJobParams.model_validate(params)
         data = self._http.post(
-            f"/jobs/{job_id}/complete",
+            f"/jobs/{id_segment(job_id, 'job id')}/complete",
             params.model_dump(exclude_none=True, mode="json"),
             idempotent=True,
+            skip_circuit_breaker=True,
+            ack="complete",
         )
         return CompleteJobResponse.model_validate(data)
 
-    def fail(self, job_id: str, params: FailJobParams | dict[str, Any]) -> FailJobResponse:
-        """Fail a job (worker nack)."""
+    def fail(
+        self,
+        job_id: str,
+        params: FailJobParams | dict[str, Any],
+    ) -> FailJobResponse:
+        """Fail a job (worker nack). Retried like :meth:`complete`."""
         if isinstance(params, dict):
             params = FailJobParams.model_validate(params)
         data = self._http.post(
-            f"/jobs/{job_id}/fail", params.model_dump(exclude_none=True), idempotent=True
+            f"/jobs/{id_segment(job_id, 'job id')}/fail",
+            params.model_dump(exclude_none=True),
+            idempotent=True,
+            skip_circuit_breaker=True,
+            ack="fail",
         )
         return FailJobResponse.model_validate(data)
 
-    def heartbeat(self, job_id: str, params: JobHeartbeatParams | dict[str, Any]) -> None:
-        """Extend job lease (heartbeat)."""
+    def heartbeat(
+        self,
+        job_id: str,
+        params: JobHeartbeatParams | dict[str, Any],
+    ) -> None:
+        """Renew the lease of a job (heartbeat), also while the circuit breaker is open.
+
+        Without ``lease_duration_secs`` the job keeps the length of its lease.
+        """
         if isinstance(params, dict):
             params = JobHeartbeatParams.model_validate(params)
         self._http.post(
-            f"/jobs/{job_id}/heartbeat", params.model_dump(exclude_none=True), idempotent=True
+            f"/jobs/{id_segment(job_id, 'job id')}/heartbeat",
+            params.model_dump(exclude_none=True),
+            idempotent=True,
+            skip_circuit_breaker=True,
         )
 
 
@@ -271,9 +302,7 @@ class AsyncJobsResource(AsyncBaseResource):
         """Create a new job."""
         if isinstance(params, dict):
             params = CreateJobParams.model_validate(params)
-        data = await self._http.post(
-            "/jobs", params.model_dump(exclude_none=True, exclude_unset=True, mode="json")
-        )
+        data = await self._http.post("/jobs", _create_body(params))
         return CreateJobResponse.model_validate(data)
 
     async def create_and_get(self, params: CreateJobParams | dict[str, Any]) -> Job:
@@ -293,7 +322,7 @@ class AsyncJobsResource(AsyncBaseResource):
 
     async def get(self, job_id: str) -> Job:
         """Get a job by ID."""
-        data = await self._http.get(f"/jobs/{job_id}")
+        data = await self._http.get(f"/jobs/{id_segment(job_id, 'job id')}")
         return Job.model_validate(data)
 
     async def history(
@@ -304,7 +333,7 @@ class AsyncJobsResource(AsyncBaseResource):
             params = JobHistoryParams.model_validate(params)
         query_params = params.model_dump(exclude_none=True) if params else None
         data, headers = await self._http.get(
-            f"/jobs/{job_id}/history", params=query_params, with_headers=True
+            f"/jobs/{id_segment(job_id, 'job id')}/history", params=query_params, with_headers=True
         )
         return Page(
             (JobHistoryEvent.model_validate(item) for item in data),
@@ -313,21 +342,23 @@ class AsyncJobsResource(AsyncBaseResource):
 
     async def cancel(self, job_id: str) -> None:
         """Cancel a pending or scheduled job."""
-        await self._http.delete(f"/jobs/{job_id}")
+        await self._http.delete(f"/jobs/{id_segment(job_id, 'job id')}")
 
     async def retry(self, job_id: str) -> Job:
         """Retry a failed or dead-lettered job."""
-        data = await self._http.post(f"/jobs/{job_id}/retry")
+        data = await self._http.post(f"/jobs/{id_segment(job_id, 'job id')}/retry")
         return Job.model_validate(data)
 
     async def boost_priority(self, job_id: str, priority: int) -> BoostPriorityResponse:
         """Boost job priority."""
-        data = await self._http.put(f"/jobs/{job_id}/priority", {"priority": priority})
+        data = await self._http.put(
+            f"/jobs/{id_segment(job_id, 'job id')}/priority", {"priority": priority}
+        )
         return BoostPriorityResponse.model_validate(data)
 
-    async def get_stats(self) -> JobStats:
-        """Get job statistics."""
-        data = await self._http.get("/jobs/stats")
+    async def get_stats(self, queue_name: str | None = None) -> JobStats:
+        """Get job statistics, of one queue or of the whole organization."""
+        data = await self._http.get("/jobs/stats", params={"queue_name": queue_name})
         return JobStats.model_validate(data)
 
     async def batch_status(self, job_ids: builtins.list[str]) -> builtins.list[BatchJobStatus]:
@@ -358,35 +389,58 @@ class AsyncJobsResource(AsyncBaseResource):
         return ClaimJobsResponse.model_validate(data)
 
     async def complete(
-        self, job_id: str, params: CompleteJobParams | dict[str, Any]
+        self,
+        job_id: str,
+        params: CompleteJobParams | dict[str, Any],
     ) -> CompleteJobResponse:
         """Complete a job (worker ack).
 
-        Lease-fenced on the server, so a network error, timeout or 5xx is retried
-        (a replay of an already-landed ack answers 409 instead of acting twice).
+        Lease-fenced on the server, so a network error, timeout or 5xx is retried,
+        also while the circuit breaker is open. When the answer to a try got lost,
+        the refusal of the next one counts as success.
         """
         if isinstance(params, dict):
             params = CompleteJobParams.model_validate(params)
         data = await self._http.post(
-            f"/jobs/{job_id}/complete",
+            f"/jobs/{id_segment(job_id, 'job id')}/complete",
             params.model_dump(exclude_none=True, mode="json"),
             idempotent=True,
+            skip_circuit_breaker=True,
+            ack="complete",
         )
         return CompleteJobResponse.model_validate(data)
 
-    async def fail(self, job_id: str, params: FailJobParams | dict[str, Any]) -> FailJobResponse:
-        """Fail a job (worker nack)."""
+    async def fail(
+        self,
+        job_id: str,
+        params: FailJobParams | dict[str, Any],
+    ) -> FailJobResponse:
+        """Fail a job (worker nack). Retried like :meth:`complete`."""
         if isinstance(params, dict):
             params = FailJobParams.model_validate(params)
         data = await self._http.post(
-            f"/jobs/{job_id}/fail", params.model_dump(exclude_none=True), idempotent=True
+            f"/jobs/{id_segment(job_id, 'job id')}/fail",
+            params.model_dump(exclude_none=True),
+            idempotent=True,
+            skip_circuit_breaker=True,
+            ack="fail",
         )
         return FailJobResponse.model_validate(data)
 
-    async def heartbeat(self, job_id: str, params: JobHeartbeatParams | dict[str, Any]) -> None:
-        """Extend job lease (heartbeat)."""
+    async def heartbeat(
+        self,
+        job_id: str,
+        params: JobHeartbeatParams | dict[str, Any],
+    ) -> None:
+        """Renew the lease of a job (heartbeat), also while the circuit breaker is open.
+
+        Without ``lease_duration_secs`` the job keeps the length of its lease.
+        """
         if isinstance(params, dict):
             params = JobHeartbeatParams.model_validate(params)
         await self._http.post(
-            f"/jobs/{job_id}/heartbeat", params.model_dump(exclude_none=True), idempotent=True
+            f"/jobs/{id_segment(job_id, 'job id')}/heartbeat",
+            params.model_dump(exclude_none=True),
+            idempotent=True,
+            skip_circuit_breaker=True,
         )

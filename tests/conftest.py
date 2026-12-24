@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import AsyncGenerator, Generator
 
@@ -24,12 +23,6 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
     )
     config.addinivalue_line("markers", "integration: marks tests as integration tests")
-
-
-@pytest.fixture(scope="session")
-def event_loop_policy():
-    """Use the default event loop policy."""
-    return asyncio.DefaultEventLoopPolicy()
 
 
 @pytest.fixture
