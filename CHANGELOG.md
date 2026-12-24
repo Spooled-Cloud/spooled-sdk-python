@@ -231,6 +231,9 @@ All notable changes to the Spooled Python SDK are documented here.
   still registering takes the worker off the server's list again.
 - **`stop()` in a signal handler cannot hang.** A signal that arrived just when the sync worker
   began or ended its pause between two claims left it waiting for itself for ever.
+- **`sys.exit()` in a signal handler always ends `start()`.** A signal that arrived just
+  when the sync worker started a thread could turn it into a `RuntimeError` or lose it, and
+  the worker sent one more claim.
 - The async worker logs a warning when a handler blocks the event loop for so long that a lease
   ends.
 - **`stop()` while `start()` is registering is honoured.** It was ignored, and the worker

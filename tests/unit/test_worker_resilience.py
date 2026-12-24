@@ -1127,6 +1127,59 @@ def test_a_signal_at_any_moment_of_the_pause_stops_the_worker() -> None:
         signal.signal(signal.SIGALRM, before)
 
 
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs an alarm to end a hang")
+def test_an_exit_at_any_moment_of_a_thread_start_stays_an_exit() -> None:
+    """``Thread.start()`` turns some of them into "RuntimeError: release unlocked lock"."""
+
+    def hang(*_args: Any) -> None:
+        raise TimeoutError("the signal handler hangs")
+
+    def run(moment: int) -> bool:
+        """Signal at the given line while the claim's thread starts; whether it is that long."""
+        server = Server()
+        is_claiming = False
+        lines = 0
+
+        def trace(frame: Any, event: str, _arg: Any) -> Any:
+            nonlocal lines, is_claiming
+            is_claiming = is_claiming or frame.f_code.co_name == "_poll"
+            if frame.f_code.co_filename != threading.__file__:
+                return trace if "/spooled/" in frame.f_code.co_filename else None
+            # Only its wait: before it a tracer, unlike a real signal, can leave a lock
+            # of the whole interpreter closed.
+            waits = frame.f_code.co_name in ("wait", "_release_save", "_acquire_restore")
+            if event == "line" and is_claiming and waits:
+                lines += 1
+                if lines == moment:
+                    signal.raise_signal(signal.SIGTERM)
+            return trace
+
+        timer = threading.Timer(1.0, signal.raise_signal, [signal.SIGTERM])
+        timer.daemon = True
+        signal.setitimer(signal.ITIMER_REAL, 5)
+        timer.start()
+        sys.settrace(trace)
+        try:
+            harness = run_until_signal(server, lambda _worker: sys.exit(0), poll_interval=60)
+        finally:
+            sys.settrace(None)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            timer.cancel()
+        assert isinstance(harness.start_error, SystemExit), f"at line {moment}"
+        assert harness.worker.state == "stopped"
+        assert server.count("claim") <= 1
+        return lines >= moment
+
+    before = signal.signal(signal.SIGALRM, hang)
+    try:
+        moment = 1
+        while run(moment):
+            moment += 1
+        assert moment > 10
+    finally:
+        signal.signal(signal.SIGALRM, before)
+
+
 def test_stop_from_a_listener_for_claimed_jobs_runs_them_all(make: Any) -> None:
     server = Server([job("a", retries=3), job("b", retries=3), job("c", retries=3)])
     harness = make(server, shutdown_timeout=3.0)

@@ -161,6 +161,11 @@ class SseServer:
         return [stream for stream in self.streams if not stream.is_gone.is_set()]
 
     def stop(self) -> None:
+        try:
+            # On Linux close() alone leaves accept() waiting, and it takes one more client.
+            self.listener.shutdown(socket.SHUT_RDWR)
+        except OSError:  # macOS: a listening socket is "not connected"
+            pass
         self.listener.close()
         for stream in self.streams:
             stream.close()

@@ -27,6 +27,7 @@ from spooled.errors import ConflictError
 from spooled.types.jobs import ClaimedJob, coerce_fail_error
 from spooled.utils.acks import AckOperation
 from spooled.utils.http import call_limits
+from spooled.utils.threads import start_thread
 from spooled.worker._common import (
     ACK_GRACE_SECONDS,
     MAX_HEARTBEAT_FRACTION,
@@ -315,7 +316,7 @@ class SpooledWorker:
         self._handler = handler
         if self._options.auto_start and self._auto_thread is None:
             self._auto_thread = threading.Thread(target=self._run_auto_start, name="spooled-worker")
-            self._auto_thread.start()
+            start_thread(self._auto_thread)
         return handler
 
     def _run_auto_start(self) -> None:
@@ -542,7 +543,7 @@ class SpooledWorker:
             return
         self._shutdown.set()
         if from_handler:
-            threading.Thread(target=self._drain, name="spooled-worker-stop").start()
+            start_thread(threading.Thread(target=self._drain, name="spooled-worker-stop"))
         else:
             self._drain()
 
@@ -618,7 +619,7 @@ class SpooledWorker:
     def _run_in_thread(self, target: Callable[..., Any], *args: Any) -> None:
         """Run ``target`` beside this thread, or in it when no thread can be started."""
         try:
-            threading.Thread(target=target, args=args, daemon=True).start()
+            start_thread(threading.Thread(target=target, args=args, daemon=True))
         except RuntimeError:  # out of threads, or the interpreter is exiting
             target(*args)
 
@@ -817,12 +818,14 @@ class SpooledWorker:
         # A thread per job: there are never more than ``concurrency``, and unlike
         # those of a pool they do not keep the process alive when they hang.
         try:
-            threading.Thread(
-                target=self._execute_handler,
-                args=(active,),
-                name=f"spooled-job-{active.job.id}",
-                daemon=True,
-            ).start()
+            start_thread(
+                threading.Thread(
+                    target=self._execute_handler,
+                    args=(active,),
+                    name=f"spooled-job-{active.job.id}",
+                    daemon=True,
+                )
+            )
         except RuntimeError as e:  # out of threads, or the interpreter is exiting
             self._report(f"Could not start job {active.job.id}", e)
             self._abandon_job(active, UNSTARTED_CLAIM_ERROR)
@@ -890,7 +893,7 @@ class SpooledWorker:
             if active.settled:
                 return
             active.timeout_timer = timer
-        timer.start()
+        start_thread(timer)
 
     def _on_job_timeout(self, active: ActiveJob) -> None:
         """The handler ran past the job's ``timeout_seconds``: stop extending its lease."""
@@ -1189,7 +1192,7 @@ class SpooledWorker:
                 return
             active.heartbeat_timer = timer
             try:
-                timer.start()
+                start_thread(timer)
             except RuntimeError as e:  # out of threads, or the interpreter is exiting
                 self._warnings.warn("Could not schedule a job heartbeat", e)
 
@@ -1255,7 +1258,7 @@ class SpooledWorker:
         timer.daemon = True
         self._worker_heartbeat_timer = timer
         try:
-            timer.start()
+            start_thread(timer)
         except RuntimeError as e:  # out of threads, or the interpreter is exiting
             self._warnings.warn("Could not schedule the worker heartbeat", e)
 

@@ -23,6 +23,7 @@ from spooled.realtime.events import (
     SubscribeCommand,
     UnsubscribeCommand,
 )
+from spooled.utils.threads import start_thread
 
 logger = logging.getLogger(__name__)
 
@@ -500,7 +501,7 @@ class Connection:
             session.thread = threading.Thread(
                 target=self._run, args=(session, error), name="spooled-realtime", daemon=True
             )
-            session.thread.start()
+            start_thread(session.thread)
         session.wake.set()
         if error is not None:
             raise error

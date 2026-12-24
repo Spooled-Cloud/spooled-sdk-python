@@ -45,6 +45,7 @@ from spooled.realtime.events import (
     SubscribeCommand,
     UnsubscribeCommand,
 )
+from spooled.utils.threads import start_thread
 
 # Optional websockets import
 try:
@@ -288,7 +289,7 @@ class WebSocketClient:
                     self._give_up(e)
 
         thread = threading.Thread(target=run, daemon=True)
-        thread.start()
+        start_thread(thread)
 
     def disconnect(self) -> None:
         """Disconnect from WebSocket server, stop reconnecting, and drop all subscriptions."""
