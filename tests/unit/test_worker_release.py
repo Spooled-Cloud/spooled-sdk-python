@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from spooled.errors import ConflictError, ServerError
+from spooled.errors import ConflictError, NotFoundError, ServerError
 from tests.unit.test_worker_resilience import (
     Harness,
     LateServer,
@@ -65,7 +65,12 @@ def test_jobs_of_a_claim_answered_during_a_stop_are_given_back(make: Any) -> Non
 
 
 @pytest.mark.parametrize(
-    "error", [ConflictError("Job lease expired", code="LEASE_EXPIRED"), ServerError("boom")]
+    "error",
+    [
+        ConflictError("Job lease expired", code="LEASE_EXPIRED"),
+        NotFoundError("Resource not found", code="NOT_FOUND"),
+        ServerError("boom"),
+    ],
 )
 def test_a_release_that_fails_is_silent_and_the_job_is_not_run(make: Any, error: Exception) -> None:
     server = releasing(Server([job("a", retries=3)]))

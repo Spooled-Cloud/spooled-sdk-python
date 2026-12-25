@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -410,6 +411,28 @@ def test_giving_up_is_reported(connect: Any, kind: str) -> None:
         assert not listener.thread.is_alive(), "events() still blocks"
         assert listener.error is not None
     assert listener.client.state.value == "disconnected"
+
+
+@pytest.mark.parametrize("kind", ["ws", "async-ws", *UNIFIED])
+def test_a_greeting_does_not_make_a_connection_healthy(connect: Any, kind: str) -> None:
+    """The API sends a ping with every new connection, also when it closes it at once."""
+    server, listener = connect(kind, max_reconnect_attempts=2)
+    listener.start()
+    for number in range(3):
+        wait_for(lambda n=number: len(server.streams) == n + 1, "the client connects")
+        server.streams[-1].send(json.dumps({"type": "Ping", "data": {}}))
+        wait_for(
+            lambda n=number: [event.type for event in listener.seen].count("ping") == n + 1,
+            "the ping arrives",
+        )
+        server.streams[-1].close()
+    wait_for(lambda: listener.client.state.value == "disconnected", "it gives up", 3)
+    assert len(server.streams) == 3
+
+
+def test_a_certificate_that_is_not_valid_now_is_an_outage() -> None:
+    assert not _core.is_final(ssl.SSLCertVerificationError(1, "certificate has expired"))
+    assert _core.is_final(ValueError("not an address"))
 
 
 @pytest.mark.parametrize("kind", ALL)

@@ -25,6 +25,7 @@ from spooled.errors import (
     ServerError,
     SpooledError,
     TimeoutError,
+    is_foreign_answer,
 )
 from spooled.types.jobs import CompleteJobParams
 from spooled.utils.acks import (
@@ -102,8 +103,14 @@ def is_taken_away(error: BaseException) -> bool:
 
 
 def is_refused_result(error: BaseException) -> bool:
-    """The server read the result and will not take it, now or later."""
-    return isinstance(error, SpooledError) and error.status_code in (400, 413, 422, 500)
+    """The server read the result and will not take it, now or later.
+
+    A 413 counts whoever sent it: the limit of a proxy is just as final.
+    """
+    return isinstance(error, SpooledError) and (
+        error.status_code == 413
+        or (error.status_code in (400, 422, 500) and not is_foreign_answer(error))
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

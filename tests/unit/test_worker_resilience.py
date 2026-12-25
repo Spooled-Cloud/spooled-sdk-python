@@ -30,7 +30,7 @@ from spooled.errors import (
     create_error_from_response,
 )
 from spooled.types.jobs import ClaimedJob
-from spooled.worker import AsyncSpooledWorker, SpooledWorker
+from spooled.worker import AsyncSpooledWorker, SpooledWorker, _common
 from spooled.worker._common import claim_pause
 
 LEASE = 5  # seconds, the shortest the API grants
@@ -717,6 +717,26 @@ def test_a_proxy_that_finds_the_result_too_large_is_believed(make: Any) -> None:
     harness.start()
     wait_for(lambda: ("fail", "job-1") in server.acks(), "the job is failed")
     assert server.count("complete") == 1
+
+
+def test_a_page_of_a_proxy_is_no_refusal_of_the_result(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_common, "SLOW_ANSWER_SECONDS", 0.0)  # tried for one lease
+    server = Server([job()])
+
+    def hook(operation: str, _number: int) -> None:
+        if operation == "complete":
+            raise create_error_from_response(400, "HTTP 400 Bad Request")
+
+    server.hook = hook
+    harness = make(server)
+    harness.handler(lambda _ctx: {})
+    harness.start()
+    wait_for(lambda: harness.data("error"), "the result is given up")
+    harness.stop()
+    assert server.count("complete") > 1
+    assert server.count("fail") == 0
 
 
 def test_an_answer_cut_short_may_have_been_a_success(make: Any) -> None:

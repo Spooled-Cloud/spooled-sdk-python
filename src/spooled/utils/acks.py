@@ -48,9 +48,11 @@ def is_lease_lost(error: BaseException) -> bool:
 def cannot_release(error: BaseException) -> bool:
     """The server has no way to give a job back (backend before 0.1.134).
 
-    That is a 404 which is not its answer about a job.
+    That is a 404 which is not its answer about a job, "Resource not found".
     """
-    return isinstance(error, NotFoundError) and "job not found" not in error.message.lower()
+    return isinstance(error, NotFoundError) and not any(
+        text in error.message.lower() for text in ("resource not found", "job not found")
+    )
 
 
 def is_no_verdict(error: BaseException) -> bool:

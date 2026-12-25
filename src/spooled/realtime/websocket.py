@@ -635,13 +635,11 @@ class AsyncWebSocketClient:
                 else:
                     self._opened = closed
                     connected_at = time.monotonic()
-                    is_healthy = False
                     try:
                         async for message in ws:
                             event = event_from_frame(message)
                             if event is None:
                                 continue
-                            is_healthy = is_healthy or event.type != "error"
                             if self._filters.match(event):
                                 _emit(event, self._event_handlers, self._all_events_handlers)
                                 # While the caller has the event, nothing is being read.
@@ -657,7 +655,7 @@ class AsyncWebSocketClient:
                         error = e
                     # A socket that stayed up starts a fresh budget. One the server
                     # accepted and closed at once does not.
-                    if is_healthy or time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
+                    if time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
                         failures = 0
                     if self._ws is ws:
                         self._ws = None

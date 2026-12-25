@@ -9,6 +9,7 @@ import json
 import logging
 import random
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -33,8 +34,8 @@ from spooled.utils.threads import start_thread
 logger = logging.getLogger(__name__)
 
 # A connection that the server accepts and closes at once is no healthy session.
-# Unless it delivered an event, it counts as a failed attempt until it has stayed
-# up this long, the same rule as the Go client.
+# It counts as a failed attempt until it has stayed up this long, the same rule as
+# the Go client. An event is no proof: the API greets every WebSocket with a ping.
 STABLE_CONNECTION_SECONDS = 10.0
 
 # After so much silence a sync WebSocket asks the server for a sign of life, and so
@@ -66,6 +67,8 @@ def is_final(error: BaseException) -> bool:
         return False  # the client's own pause after an outage; it ends by itself
     if isinstance(error, SpooledError):
         return not error.is_retryable() and not is_foreign_answer(error)
+    if isinstance(error, ssl.SSLError):
+        return False  # a certificate can be renewed; its error is a ValueError, too
     return (
         isinstance(
             error,
@@ -573,13 +576,11 @@ class Connection:
                 continue
 
             connected_at = time.monotonic()
-            is_healthy = False
             error = None
             try:
                 for event in link.events():
                     if session.closed.is_set() or session.link is not link:
                         break
-                    is_healthy = is_healthy or event.type != "error"
                     self._outlive(self._deliver, event)
                     if link.finished:
                         break
@@ -596,7 +597,7 @@ class Connection:
                 self._debug("The stream is finished", None)
                 self._outlive(self._end, session)
                 return
-            if is_healthy or time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
+            if time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
                 failures = 0
 
     def _try_to_connect(self, session: _Session) -> None:

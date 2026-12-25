@@ -4,6 +4,19 @@ All notable changes to the Spooled Python SDK are documented here.
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-24
+### Fixed
+
+- A realtime connection is tried again after an error of the server's certificate. The client took
+  it for a mistake in its own settings and stopped for good.
+- The pause between two realtime connections grows when the server accepts a connection and closes
+  it at once, and the client gives up after its number of tries. The greeting of the server counted
+  as proof of a healthy connection.
+- A worker that gives a job back which no longer exists no longer takes the answer for one of a
+  server that cannot do that.
+- An error page of a proxy (400, 422 or 500) in reply to a result no longer fails the job when the
+  tries run out.
+
 ## [1.9.0] - 2026-12-24
 ### Added
 
