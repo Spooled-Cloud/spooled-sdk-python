@@ -14,6 +14,8 @@ All notable changes to the Spooled Python SDK are documented here.
   as proof of a healthy connection.
 - A worker that gives a job back which no longer exists no longer takes the answer for one of a
   server that cannot do that.
+- Ctrl+C at the moment in which the worker starts a job no longer fails that job. It got no
+  thread, so the worker waited for it until the shutdown timeout and then failed it.
 - An error page of a proxy (400, 422 or 500) in reply to a result no longer fails the job when the
   tries run out.
 

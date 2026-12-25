@@ -965,10 +965,21 @@ def test_a_signal_loses_no_job(ending: str, when: str) -> None:
             time.sleep(0.1)
 
     server.hook = hook
+    workers: list[Any] = []
+
+    def press() -> None:
+        # Python drops an exception that is raised while a finished thread is tidied
+        # up. The main thread does that at every poll here, because this server answers
+        # at once. So press again while the worker goes on as if nothing had happened.
+        time.sleep(0.1)
+        signal.raise_signal(signal.SIGTERM)
+        while not workers or workers[0].state == "running":
+            time.sleep(1)
+            if workers and workers[0].state == "running":
+                signal.raise_signal(signal.SIGTERM)
+
     if when == "job":
-        timer = threading.Timer(0.1, signal.raise_signal, [signal.SIGTERM])
-        timer.daemon = True
-        timer.start()
+        threading.Thread(target=press, daemon=True).start()
 
     def interrupt(_worker: Any) -> None:
         raise KeyboardInterrupt
@@ -979,12 +990,37 @@ def test_a_signal_loses_no_job(ending: str, when: str) -> None:
         "exit": lambda _worker: sys.exit(0),
         "interrupt": interrupt,
     }
-    harness = run_until_signal(server, on_signal[ending])
+
+    def handle(worker: Any) -> None:
+        workers.append(worker)
+        on_signal[ending](worker)
+
+    harness = run_until_signal(server, handle)
     error = {"stop": type(None), "interrupt": KeyboardInterrupt}.get(ending, SystemExit)
     assert isinstance(harness.start_error, error)
     assert sorted(server.acks()) == [("complete", "a"), ("complete", "b")]
     assert harness.worker.state == "stopped"
     assert server.count("deregister") == 1
+
+
+def test_an_interrupt_while_a_job_is_being_started_loses_no_job() -> None:
+    server = Server([job("a", retries=3), job("b", retries=3)])
+    harness = Harness(server, is_async=False, shutdown_timeout=2.0)
+    harness.handler(lambda _ctx: {})
+    schedule = harness.worker._schedule_job_heartbeat
+    pressed: list[bool] = []
+
+    def interrupted(*args: Any) -> None:
+        schedule(*args)
+        if not pressed:
+            pressed.append(True)
+            raise KeyboardInterrupt
+
+    harness.worker._schedule_job_heartbeat = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        harness.worker.start()
+    assert sorted(server.acks()) == [("complete", "a"), ("complete", "b")]
+    assert harness.worker.state == "stopped"
 
 
 def test_a_claim_that_outlasts_the_shutdown_gives_its_jobs_back(make: Any) -> None:

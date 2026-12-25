@@ -929,8 +929,14 @@ class SpooledWorker:
     def _start_job(self, active: ActiveJob) -> None:
         """Start the heartbeat and the handler of a registered job."""
         fraction = min(self._options.heartbeat_fraction, MAX_HEARTBEAT_FRACTION)
-        self._schedule_job_heartbeat(active, self._options.lease_duration * fraction)
+        try:
+            self._schedule_job_heartbeat(active, self._options.lease_duration * fraction)
+        finally:
+            # Also when a signal handler raised in there: stop() waits for the job, and
+            # without a thread it would never end.
+            self._start_handler(active)
 
+    def _start_handler(self, active: ActiveJob) -> None:
         # A thread per job: there are never more than ``concurrency``, and unlike
         # those of a pool they do not keep the process alive when they hang.
         try:
