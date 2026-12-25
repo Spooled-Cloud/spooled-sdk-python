@@ -220,6 +220,9 @@ cancelled, which is what Ctrl+C does under `asyncio.run()`.
    be killed: it keeps running but its late result is discarded.
 5. The worker deregisters last, once every claimed job has been completed, failed or given back.
 
+A server that does not answer cannot hold `stop()` up for long: after `shutdown_timeout` it waits up
+to 10 seconds for the last acks and up to 5 seconds for the deregistration.
+
 `start()` returns only after `stop()` has finished, so it is safe to close the client
 right after `start()` returns, even when `stop()` ran on another thread. Set
 `shutdown_timeout` at least as long as your longest handler.

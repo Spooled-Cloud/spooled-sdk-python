@@ -489,7 +489,7 @@ def _proto_job_to_grpc_job(job: Any) -> GrpcJob:
         queue_name=job.queue_name,
         status=_job_status_to_str(job.status),
         payload=_struct_to_dict(job.payload) or {},
-        result=_struct_to_dict(job.result),
+        result=_struct_to_dict(job.result) if job.HasField("result") else None,
         retry_count=job.retry_count,
         max_retries=job.max_retries,
         last_error=job.last_error or None,

@@ -4,6 +4,18 @@ All notable changes to the Spooled Python SDK are documented here.
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-25
+### Fixed
+
+- `stop()` of a worker no longer waits up to 30 seconds more for a server that accepts the
+  deregistration but does not answer. It waits at most 5 seconds for it.
+- A worker that stops shortly after an outage deregisters, although the circuit breaker is still
+  open. The server listed it as running until its heartbeats were missed, and until then it took a
+  place in the plan's worker limit. `workers.deregister()` is now also retried after a network
+  error, a timeout or a 5xx.
+- `GrpcJob.result` is `None` for a job without a result, as its type says and as over REST. It was
+  `{}`, which is now only a result that is empty. Code that reads it without a check needs one.
+
 ## [1.9.1] - 2026-12-24
 ### Fixed
 

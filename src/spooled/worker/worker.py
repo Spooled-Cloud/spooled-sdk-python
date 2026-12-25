@@ -662,7 +662,9 @@ class SpooledWorker:
 
     def _deregister(self, worker_id: str) -> None:
         try:
-            self._client.workers.deregister(worker_id)
+            # A server that does not answer must not hold stop() up.
+            with call_limits(timeout=MIN_ANSWER_SECONDS, skip_retry=True):
+                self._client.workers.deregister(worker_id)
             if self._debug:
                 self._debug("Worker deregistered", None)
         except Exception as e:

@@ -124,9 +124,9 @@ def test_a_job_stream_reports_its_end_after_an_error(client: Any) -> None:
     assert seen == ["one", "error", "end"]
 
 
-def test_a_job_without_a_result_has_an_empty_one(client: Any) -> None:
+def test_a_job_without_a_result_has_none(client: Any) -> None:
     new, done = client.queue.dequeue("q", "w").jobs
-    assert new.result == {}
+    assert new.result is None
     assert done.result == {}
 
 

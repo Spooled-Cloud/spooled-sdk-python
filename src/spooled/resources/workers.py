@@ -69,8 +69,14 @@ class WorkersResource(BaseResource):
         )
 
     def deregister(self, worker_id: str) -> None:
-        """Deregister a worker."""
-        self._http.post(f"/workers/{id_segment(worker_id, 'worker id')}/deregister")
+        """Deregister a worker, also while the circuit breaker is open."""
+        # A worker that is offline already stays so. One that stops right after an
+        # outage would keep its place in the plan's worker limit.
+        self._http.post(
+            f"/workers/{id_segment(worker_id, 'worker id')}/deregister",
+            idempotent=True,
+            skip_circuit_breaker=True,
+        )
 
 
 class AsyncWorkersResource(AsyncBaseResource):
@@ -127,5 +133,11 @@ class AsyncWorkersResource(AsyncBaseResource):
         )
 
     async def deregister(self, worker_id: str) -> None:
-        """Deregister a worker."""
-        await self._http.post(f"/workers/{id_segment(worker_id, 'worker id')}/deregister")
+        """Deregister a worker, also while the circuit breaker is open."""
+        # A worker that is offline already stays so. One that stops right after an
+        # outage would keep its place in the plan's worker limit.
+        await self._http.post(
+            f"/workers/{id_segment(worker_id, 'worker id')}/deregister",
+            idempotent=True,
+            skip_circuit_breaker=True,
+        )

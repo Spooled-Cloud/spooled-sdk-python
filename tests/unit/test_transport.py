@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from typing import Any
@@ -27,6 +28,7 @@ from spooled.utils import retry as retry_module
 from spooled.utils.acks import is_lease_lost
 from spooled.utils.circuit_breaker import CircuitBreaker, CircuitState
 from spooled.utils.retry import calculate_delay, should_retry
+from spooled.worker import AsyncSpooledWorker, SpooledWorker
 
 BASE = "http://localhost:8080"
 ACK = {"worker_id": "w", "lease_id": "l"}
@@ -470,3 +472,54 @@ def test_the_code_of_an_error_is_always_text() -> None:
     assert error.code == "unknown_error"
     assert error.message == "Unknown error"
     assert not is_lease_expired(error)
+
+
+async def test_a_worker_signs_off_while_the_breaker_is_open(kind: str, slept: list[float]) -> None:
+    def answer(_n: int) -> httpx.Response:
+        is_sign_off = api.paths[-1].endswith("/deregister")
+        return httpx.Response(204) if is_sign_off else error(503, "UNAVAILABLE")
+
+    api = Api(kind, answer, circuit_breaker=CircuitBreakerConfig(failure_threshold=1))
+    with pytest.raises(ServerError):
+        await api.call("jobs.create", {"queue_name": "q", "payload": {}})
+    with pytest.raises(CircuitBreakerOpenError):
+        await api.call("queues.list")
+    await api.call("workers.deregister", "w1")
+    assert api.paths[-1] == "/api/v1/workers/w1/deregister"
+
+
+async def test_a_stopping_worker_does_not_wait_long_for_its_sign_off(kind: str) -> None:
+    def answer(_n: int) -> httpx.Response:
+        if api.paths[-1].endswith("/register"):
+            body = {
+                "id": "w1",
+                "queue_name": "q",
+                "lease_duration_secs": 30,
+                "heartbeat_interval_secs": 30,
+            }
+            return httpx.Response(201, json=body)
+        if api.paths[-1].endswith("/claim"):
+            return httpx.Response(200, json={"jobs": []})
+        raise httpx.ReadTimeout("no answer")
+
+    api = Api(kind, answer, timeout=30.0)
+    api.client._http._client.timeout = httpx.Timeout(30.0)
+    worker_type: Any = SpooledWorker if kind == "sync" else AsyncSpooledWorker
+    worker = worker_type(api.client, "q", poll_interval=0.01)
+    if kind == "sync":
+        worker.process(lambda _ctx: None)
+        running = asyncio.create_task(asyncio.to_thread(worker.start))
+    else:
+
+        async def handler(_ctx: Any) -> None: ...
+
+        worker.process(handler)
+        running = asyncio.create_task(worker.start())
+    while not api.paths or not api.paths[-1].endswith("/claim"):
+        await asyncio.sleep(0.01)
+    await (asyncio.to_thread(worker.stop) if kind == "sync" else worker.stop())
+    await running
+
+    sign_offs = [r for r in api.requests if r.url.path.endswith("/deregister")]
+    assert len(sign_offs) == 1
+    assert max(sign_offs[0].extensions["timeout"].values()) <= 5
