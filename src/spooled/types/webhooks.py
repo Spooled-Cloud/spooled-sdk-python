@@ -32,6 +32,7 @@ WebhookEvent = Literal[
     "schedule.triggered",
     "workflow.completed",
     "workflow.failed",
+    "workflow.cancelled",
 ]
 
 # Body an outgoing webhook is delivered as. ``json`` (the default) is the

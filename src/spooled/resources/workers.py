@@ -7,7 +7,9 @@ from __future__ import annotations
 from typing import Any
 
 from spooled.resources.base import AsyncBaseResource, BaseResource
+from spooled.types.common import Page, parse_has_more
 from spooled.types.workers import (
+    ListWorkersParams,
     RegisterWorkerParams,
     RegisterWorkerResponse,
     Worker,
@@ -20,10 +22,21 @@ from spooled.utils.path import id_segment
 class WorkersResource(BaseResource):
     """Workers resource (sync)."""
 
-    def list(self) -> list[WorkerSummary]:
-        """List all workers."""
-        data = self._http.get("/workers")
-        return [WorkerSummary.model_validate(item) for item in data]
+    def list(self, params: ListWorkersParams | dict[str, Any] | None = None) -> Page[WorkerSummary]:
+        """List workers, those that report first, at most 100 at a time.
+
+        Returns a list with ``has_more`` (from ``X-Has-More``): when it is
+        ``True``, ask for the next page with ``offset + len(page)``. It is
+        ``None`` from a server older than 0.1.135, which has no paging and sends
+        the first 100 whatever ``params`` say.
+        """
+        if isinstance(params, dict):
+            params = ListWorkersParams.model_validate(params)
+        query_params = params.model_dump(exclude_none=True) if params else None
+        data, headers = self._http.get("/workers", params=query_params, with_headers=True)
+        return Page(
+            (WorkerSummary.model_validate(item) for item in data), has_more=parse_has_more(headers)
+        )
 
     def get(self, worker_id: str) -> Worker:
         """Get a worker by ID."""
@@ -63,10 +76,23 @@ class WorkersResource(BaseResource):
 class AsyncWorkersResource(AsyncBaseResource):
     """Workers resource (async)."""
 
-    async def list(self) -> list[WorkerSummary]:
-        """List all workers."""
-        data = await self._http.get("/workers")
-        return [WorkerSummary.model_validate(item) for item in data]
+    async def list(
+        self, params: ListWorkersParams | dict[str, Any] | None = None
+    ) -> Page[WorkerSummary]:
+        """List workers, those that report first, at most 100 at a time.
+
+        Returns a list with ``has_more`` (from ``X-Has-More``): when it is
+        ``True``, ask for the next page with ``offset + len(page)``. It is
+        ``None`` from a server older than 0.1.135, which has no paging and sends
+        the first 100 whatever ``params`` say.
+        """
+        if isinstance(params, dict):
+            params = ListWorkersParams.model_validate(params)
+        query_params = params.model_dump(exclude_none=True) if params else None
+        data, headers = await self._http.get("/workers", params=query_params, with_headers=True)
+        return Page(
+            (WorkerSummary.model_validate(item) for item in data), has_more=parse_has_more(headers)
+        )
 
     async def get(self, worker_id: str) -> Worker:
         """Get a worker by ID."""

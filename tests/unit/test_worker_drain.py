@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from spooled.errors import NotFoundError
 from spooled.types.jobs import (
     FAIL_ERROR_FALLBACK,
     FAIL_ERROR_MAX_LENGTH,
@@ -67,7 +68,12 @@ class FakeClient:
             fail=self._wrap(self._fail),
             heartbeat=self._wrap(self._heartbeat),
             retry=self._wrap(lambda job_id: self.calls.append(("retry", job_id))),
+            release=self._wrap(self._release),
         )
+
+    def _release(self, job_id: str, params: Any) -> None:
+        # An older server, which cannot take a claimed job back.
+        raise NotFoundError("Not Found")
 
     def get_config(self) -> Any:
         return SimpleNamespace(debug_fn=None)

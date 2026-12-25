@@ -4,6 +4,35 @@ All notable changes to the Spooled Python SDK are documented here.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-24
+### Added
+
+- `jobs.release(job_id, {"worker_id", "lease_id"})`, sync and async, and
+  `client.grpc.queue.release(...)`: give a claimed job back without running it. It is queued
+  again and no retry is counted. Needs Spooled 0.1.134 or newer.
+- `workers.list()` takes `limit` and `offset` and returns a `Page` (still a `list`) with
+  `has_more`.
+- The webhook event `workflow.cancelled`, `last_run_status` of a schedule and `updated_at` of a
+  job summary.
+
+### Changed
+
+- **A stopping worker gives back the jobs it has not started**, instead of running them during
+  the drain or failing them: they are queued again, no retry is counted, and no `job:failed`
+  is emitted for them. With a server older than 0.1.134 it behaves as before.
+
+### Fixed
+
+- `StreamOptions.on_connected` of a gRPC job stream is called when the server has answered,
+  not when the call was started, and not for a refused stream.
+- `worker.stop()` before `start()` had begun was ignored, and the worker then ran for good.
+  That `start()` now returns at once.
+- An `async def` listener on the sync `SpooledWorker` was never run.
+- Two `events()` loops on one `AsyncWebSocketClient` ran handlers twice. The second loop now
+  raises `RuntimeError`.
+- `client.realtime(retry_first_connect=True)` raised when the API was away at the first
+  sign-in. It now returns and the client signs in when it connects; a refused key still raises.
+
 ## [1.8.0] - 2026-12-24
 
 ### Security

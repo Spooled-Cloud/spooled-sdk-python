@@ -408,6 +408,10 @@ def _emit(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class _SecondReaderError(RuntimeError):
+    """Another events() loop reads from the client."""
+
+
 class AsyncWebSocketClient:
     """
     Asynchronous WebSocket client with auto-reconnect support.
@@ -453,6 +457,8 @@ class AsyncWebSocketClient:
         self._closed = asyncio.Event()
         # The session (its ``_closed``) that has been connected at least once.
         self._opened: asyncio.Event | None = None
+        # An events() loop is connecting, waiting or reading.
+        self._is_reading = False
 
         # Event handlers
         self._event_handlers: dict[RealtimeEventType, list[Callable[[RealtimeEvent], None]]] = {}
@@ -579,6 +585,14 @@ class AsyncWebSocketClient:
         if self._ws:
             await self._send_command(PingCommand())
 
+    def _start_reading(self) -> None:
+        if self._is_reading:
+            raise _SecondReaderError(
+                "Another events() loop is reading from this client. Use one loop (and on() or "
+                "on_event() for several handlers), or a client for each loop."
+            )
+        self._is_reading = True
+
     async def events(self) -> AsyncGenerator[RealtimeEvent, None]:
         """
         Async generator that yields events.
@@ -592,6 +606,10 @@ class AsyncWebSocketClient:
         Raises the reason when the API rejects the token (401, 403), or when
         ``max_reconnect_attempts`` attempts in a row have failed.
 
+        One loop reads from a client at a time: a second one, running beside it,
+        raises ``RuntimeError``. A loop that was left (``break``) is no longer
+        in the way.
+
         Example:
             >>> async for event in ws.events():
             ...     print(f"Event: {event.type}")
@@ -602,64 +620,77 @@ class AsyncWebSocketClient:
         limit = self._options.max_reconnect_attempts if self._options.auto_reconnect else 0
         failures = 0
 
-        while not closed.is_set():
-            error: Exception | None = None
-            ws = self._ws
-            if ws is None:
-                try:
-                    await self._open(closed)
-                    continue
-                except Exception as e:
-                    error = e
-            else:
-                self._opened = closed
-                connected_at = time.monotonic()
-                is_healthy = False
-                try:
-                    async for message in ws:
-                        event = event_from_frame(message)
-                        if event is None:
-                            continue
-                        is_healthy = is_healthy or event.type != "error"
-                        if self._filters.match(event):
-                            _emit(event, self._event_handlers, self._all_events_handlers)
-                            yield event
-                        if closed.is_set():
-                            return
-                except Exception as e:
-                    error = e
-                # A socket that stayed up starts a fresh budget. One the server
-                # accepted and closed at once does not.
-                if is_healthy or time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
-                    failures = 0
-                if self._ws is ws:
-                    self._ws = None
-                # A RuntimeError: another events() reads from it, so it stays open.
-                if not isinstance(error, RuntimeError):
-                    self._open_sockets.discard(ws)
+        self._start_reading()
+        holds = True
+        try:
+            while not closed.is_set():
+                error: Exception | None = None
+                ws = self._ws
+                if ws is None:
+                    try:
+                        await self._open(closed)
+                        continue
+                    except Exception as e:
+                        error = e
+                else:
+                    self._opened = closed
+                    connected_at = time.monotonic()
+                    is_healthy = False
+                    try:
+                        async for message in ws:
+                            event = event_from_frame(message)
+                            if event is None:
+                                continue
+                            is_healthy = is_healthy or event.type != "error"
+                            if self._filters.match(event):
+                                _emit(event, self._event_handlers, self._all_events_handlers)
+                                # While the caller has the event, nothing is being read.
+                                self._is_reading = holds = False
+                                yield event
+                                self._start_reading()
+                                holds = True
+                            if closed.is_set():
+                                return
+                    except _SecondReaderError:
+                        raise
+                    except Exception as e:
+                        error = e
+                    # A socket that stayed up starts a fresh budget. One the server
+                    # accepted and closed at once does not.
+                    if is_healthy or time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
+                        failures = 0
+                    if self._ws is ws:
+                        self._ws = None
+                    # A RuntimeError: another events() reads from it, so it stays open.
+                    if not isinstance(error, RuntimeError):
+                        self._open_sockets.discard(ws)
 
-            if closed.is_set():
-                return
-            failures += 1
-            self._debug(f"WebSocket error: {error or 'closed by the server'}", None)
-            may_go_on = self._opened is closed or self._options.retry_first_connect
-            if (
-                not may_go_on
-                or (limit is not None and failures > limit)
-                or (error is not None and is_final(error))
-            ):
-                self._set_state(ConnectionState.DISCONNECTED)
-                if error is None:
-                    return  # an orderly end, and no attempt is left
-                raise error
+                if closed.is_set():
+                    return
+                failures += 1
+                self._debug(f"WebSocket error: {error or 'closed by the server'}", None)
+                may_go_on = self._opened is closed or self._options.retry_first_connect
+                if (
+                    not may_go_on
+                    or (limit is not None and failures > limit)
+                    or (error is not None and is_final(error))
+                ):
+                    self._set_state(ConnectionState.DISCONNECTED)
+                    if error is None:
+                        return  # an orderly end, and no attempt is left
+                    raise error
 
-            self._set_state(ConnectionState.RECONNECTING)
-            delay = backoff(
-                failures, self._options.reconnect_delay, self._options.max_reconnect_delay
-            )
-            self._debug(f"Reconnecting in {delay:.1f}s (attempt {failures})", None)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(closed.wait(), delay)
+                self._set_state(ConnectionState.RECONNECTING)
+                delay = backoff(
+                    failures, self._options.reconnect_delay, self._options.max_reconnect_delay
+                )
+                self._debug(f"Reconnecting in {delay:.1f}s (attempt {failures})", None)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(closed.wait(), delay)
+        finally:
+            # Not when another loop took over while this one was at its event.
+            if holds:
+                self._is_reading = False
 
     # ─────────────────────────────────────────────────────────────────────────
     # Private methods

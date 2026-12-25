@@ -17,7 +17,12 @@ from typing import Any, Protocol
 
 import httpx
 
-from spooled.errors import SpooledError, create_error_from_response, is_foreign_answer
+from spooled.errors import (
+    CircuitBreakerOpenError,
+    SpooledError,
+    create_error_from_response,
+    is_foreign_answer,
+)
 from spooled.realtime.events import (
     RealtimeEvent,
     SubscribeCommand,
@@ -57,6 +62,8 @@ def is_final(error: BaseException) -> bool:
     The API refused the token or the subscription, the address is wrong, or a
     package is missing. A page of something in front of the API is an outage.
     """
+    if isinstance(error, CircuitBreakerOpenError):
+        return False  # the client's own pause after an outage; it ends by itself
     if isinstance(error, SpooledError):
         return not error.is_retryable() and not is_foreign_answer(error)
     return (

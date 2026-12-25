@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import queue
 import re
+import threading
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -207,6 +208,12 @@ class GrpcRenewLeaseResponse(BaseModel):
 
     success: bool
     new_expires_at: datetime | None = None
+
+
+class GrpcReleaseResponse(BaseModel):
+    """Response from giving a claimed job back."""
+
+    success: bool
 
 
 class GrpcGetJobResponse(BaseModel):
@@ -416,7 +423,7 @@ def _map_grpc_error(error: Any, timeout_seconds: float | None) -> SpooledError:
         if code in (
             grpc.StatusCode.FAILED_PRECONDITION,
             grpc.StatusCode.ABORTED,
-            # Register with a worker_id another organization uses (REST: 409).
+            # From servers before 0.1.134: a worker_id another organization used (REST: 409).
             grpc.StatusCode.ALREADY_EXISTS,
         ):
             # A lost or mismatched lease has to carry LEASE_EXPIRED so
@@ -506,11 +513,56 @@ def _proto_job_to_grpc_job(job: Any) -> GrpcJob:
 
 @dataclass
 class StreamOptions:
-    """Options for streaming operations."""
+    """Options for streaming operations.
+
+    ``on_connected`` runs once, when the server has answered the stream: on a
+    thread of its own, or on the one that reads the stream if that sees the first
+    message sooner. It does not run for a stream that the server refuses or that
+    never reaches it.
+    """
 
     on_connected: Callable[[], None] | None = None
     on_error: Callable[[Exception], None] | None = None
     on_end: Callable[[], None] | None = None
+
+
+# How long after an empty answer a refusal may still be on its way.
+_REFUSAL_SECONDS = 0.2
+
+
+class _Connected:
+    """Calls ``on_connected`` once, when the server has answered a stream."""
+
+    def __init__(self, call: Any, callback: Callable[[], None]) -> None:
+        self._call = call
+        self._callback = callback
+        # Re-entrant: the callback may read the stream.
+        self._lock = threading.RLock()
+        self._done = False
+        self._ended = threading.Event()
+        add_callback = getattr(call, "add_callback", None)
+        if add_callback is not None and add_callback(self._ended.set) is False:
+            self._ended.set()
+        threading.Thread(target=self.notify, name="spooled-grpc-connected", daemon=True).start()
+
+    def notify(self, *, has_message: bool = False) -> None:
+        with self._lock:
+            if self._done:
+                return
+            if not has_message:
+                # Blocks until the server answers or the call ends.
+                initial = getattr(self._call, "initial_metadata", None)
+                if initial is not None and not initial():
+                    # Nothing came with the answer: it may be a refusal.
+                    self._ended.wait(_REFUSAL_SECONDS)
+                    if self._ended.is_set() and self._call.code() != grpc.StatusCode.OK:
+                        self._done = True
+                        return
+            self._done = True
+            try:
+                self._callback()
+            except Exception:
+                logger.exception("The on_connected callback failed")
 
 
 class JobStream:
@@ -535,6 +587,8 @@ class JobStream:
         self._timeout_seconds = timeout_seconds
         self._cancelled = False
         self._ended = False
+        callback = self._options.on_connected
+        self._connected = _Connected(call, callback) if callback else None
 
     def __iter__(self) -> Iterator[GrpcJob]:
         return self
@@ -554,6 +608,8 @@ class JobStream:
 
         try:
             proto_job = next(self._call)
+            if self._connected:
+                self._connected.notify(has_message=True)
             return _proto_job_to_grpc_job(proto_job)
         except StopIteration:
             self._end()
@@ -640,6 +696,7 @@ class ProcessJobsStream:
         self._server_ended = False
         self._cancelled = False
         self._started = False
+        self._connected: _Connected | None = None
 
     def _ensure_started(self) -> None:
         """Ensure the stream is started."""
@@ -665,6 +722,8 @@ class ProcessJobsStream:
             kwargs["timeout"] = self._timeout_seconds
         self._stream = self._call(request_generator(), **kwargs)
         self._started = True
+        if self._options.on_connected:
+            self._connected = _Connected(self._stream, self._options.on_connected)
 
     def send(self, request: ProcessRequest) -> None:
         """Send a request to the server.
@@ -737,6 +796,8 @@ class ProcessJobsStream:
 
         try:
             for proto_resp in self._stream:
+                if self._connected:
+                    self._connected.notify(has_message=True)
                 response = ProcessResponse()
 
                 which = proto_resp.WhichOneof("response")
@@ -980,6 +1041,36 @@ class GrpcQueueService:
             next_retry_delay_secs=response.next_retry_delay_secs,
         )
 
+    def release(self, job_id: str, worker_id: str, *, lease_id: str) -> GrpcReleaseResponse:
+        """
+        Give a claimed job back without running it (backend 0.1.134+).
+
+        It can be claimed again at once and no retry is counted.
+
+        Args:
+            job_id: Job ID
+            worker_id: Worker ID
+            lease_id: Lease fencing token from the dequeued job
+
+        Returns:
+            GrpcReleaseResponse with a success flag
+
+        Raises:
+            ConflictError: ``LEASE_EXPIRED``, this worker does not hold the job
+                any more.
+            ServerError: among others, from an older server, which has no
+                ``Release`` (gRPC ``UNIMPLEMENTED``).
+
+        Example:
+            >>> for job in grpc_client.queue.dequeue("q", "worker-1").jobs:
+            ...     grpc_client.queue.release(job.id, "worker-1", lease_id=job.lease_id)
+        """
+        from spooled.grpc.stubs import ReleaseRequest
+
+        request = ReleaseRequest(job_id=job_id, worker_id=worker_id, lease_id=lease_id)
+        response = _call_unary(self._stub.Release, request, self._metadata, self._timeout_seconds)
+        return GrpcReleaseResponse(success=response.success)
+
     def renew_lease(
         self,
         job_id: str,
@@ -1115,9 +1206,6 @@ class GrpcQueueService:
         if self._stream_timeout_seconds is not None:
             kwargs["timeout"] = self._stream_timeout_seconds
         call = self._stub.StreamJobs(request, **kwargs)
-
-        if options and options.on_connected:
-            options.on_connected()
 
         return JobStream(call, options, self._stream_timeout_seconds)
 

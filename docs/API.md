@@ -147,6 +147,13 @@ for job in claimed.jobs:
     client.jobs.complete(job.id, {"worker_id": "worker-1", "lease_id": job.lease_id, "result": {}})
 ```
 
+`release` gives a claimed job back without running it (server 0.1.134 or newer): it is queued
+again and no retry is counted.
+
+```python
+client.jobs.release(job.id, {"worker_id": "worker-1", "lease_id": job.lease_id})
+```
+
 `claim` and `heartbeat` take `lease_duration_secs` (5-3600). Without it a claim uses the
 server's default (30 seconds on Spooled Cloud), and a heartbeat keeps the length the lease has.
 
@@ -276,6 +283,7 @@ schedule = client.schedules.create({
 
 ```python
 schedules = client.schedules.list({"is_active": True})
+# schedule.last_run_status: "running", "success", "failed" or None (servers from 0.1.135)
 ```
 
 ### Update Schedule
@@ -340,6 +348,10 @@ client.workflows.cancel("wf_xxx")
 ```python
 for worker in client.workers.list():
     print(worker.id, worker.status, worker.jobs_processed, worker.jobs_failed)
+
+page = client.workers.list({"limit": 20, "offset": 0})  # limit 1-100, default 100
+if page.has_more:  # None on a server older than 0.1.135, which has no paging
+    ...
 ```
 
 `jobs_processed` counts jobs the worker completed and `jobs_failed` the failures it
@@ -370,7 +382,7 @@ slack = client.webhooks.create({
 Events: `job.created`, `job.started`, `job.completed`, `job.failed`, `job.cancelled`,
 `job.deadlettered`, `job.retried`, `queue.paused`, `queue.resumed`,
 `worker.registered`, `worker.deregistered`, `schedule.triggered`,
-`workflow.completed`, `workflow.failed`. Webhook objects read `events` and `format` as
+`workflow.completed`, `workflow.failed`, `workflow.cancelled`. Webhook objects read `events` and `format` as
 plain strings too, so a webhook with an event or format added by a newer server still
 parses; `update(..., {"format": "teams"})` changes the format, leaving it out keeps it.
 

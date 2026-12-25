@@ -337,6 +337,7 @@ class SpooledClient:
             >>> realtime.subscribe(SubscriptionFilter(queue="emails"))
         """
         try:
+            from spooled.realtime._core import is_final
             from spooled.realtime.unified import (
                 SpooledRealtime,
                 SpooledRealtimeOptions,
@@ -347,7 +348,14 @@ class SpooledClient:
             ) from e
 
         # Get an initial JWT (fails fast on auth errors at call time).
-        token = self.get_jwt_token()
+        # With ``retry_first_connect`` an API that is away is no reason to fail:
+        # the connection asks for the token again on every attempt.
+        try:
+            token = self.get_jwt_token()
+        except Exception as e:
+            if not retry_first_connect or is_final(e):
+                raise
+            token = ""
 
         options = SpooledRealtimeOptions(
             base_url=self._config.base_url,

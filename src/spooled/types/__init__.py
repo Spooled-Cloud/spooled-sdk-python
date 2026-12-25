@@ -82,6 +82,8 @@ from spooled.types.jobs import (
     ListJobsParams,
     PurgeDlqParams,
     PurgeDlqResponse,
+    ReleaseJobParams,
+    ReleaseJobResponse,
     RetryDlqParams,
     RetryDlqResponse,
 )
@@ -134,6 +136,7 @@ from spooled.types.webhooks import (
     WebhookLastStatus,
 )
 from spooled.types.workers import (
+    ListWorkersParams,
     RegisterWorkerParams,
     RegisterWorkerResponse,
     Worker,
@@ -165,6 +168,8 @@ __all__ = [
     "JobStatus",
     "Job",
     "JobSummary",
+    "ReleaseJobParams",
+    "ReleaseJobResponse",
     "JobStats",
     "CreateJobParams",
     "CreateJobResponse",
@@ -200,6 +205,7 @@ __all__ = [
     # Workers
     "WorkerStatus",
     "Worker",
+    "ListWorkersParams",
     "WorkerSummary",
     "RegisterWorkerParams",
     "RegisterWorkerResponse",

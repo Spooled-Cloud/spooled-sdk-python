@@ -68,9 +68,9 @@ soon as `@worker.process` registers the handler. Register event listeners before
 
 Pass a stable id (1-128 characters from `A-Z a-z 0-9 . _ -`) and registration becomes an upsert: the worker reuses the same row every time it starts, and re-registering an id you already own is not charged against the plan worker cap.
 
-Omit it and the server mints a fresh UUID on every registration. The row from the previous run keeps occupying the plan worker cap until the stale-worker reaper clears it, which takes about two minutes — so a worker that crash-loops on a tight plan can register itself into a `RateLimitError` with code `QUOTA_EXCEEDED`. Give any long-lived or supervised worker a stable id; the UUID default is fine for one-off and short-lived workers.
+Omit it and the server mints a fresh UUID on every registration. The row from the previous run keeps occupying the plan worker cap until it has been silent for 90 seconds (two minutes before API 0.1.135) — so a worker that crash-loops on a tight plan can register itself into a `RateLimitError` with code `QUOTA_EXCEEDED`. Give any long-lived or supervised worker a stable id; the UUID default is fine for one-off and short-lived workers.
 
-Worker ids are global across all Spooled accounts, not per organization. An id that already belongs to a different organization is rejected with a 409 `ConflictError`, so generic ids such as `worker-1` are effectively taken, and so is a bare host or pod name (`worker-0`, or an AWS default such as `ip-172-31-5-17`). Build the id from a prefix, the host name and a random suffix, generate it once, and keep it so every restart sends the same one; the random suffix is what makes it yours, since host names repeat across accounts:
+Worker ids belong to your organization (API 0.1.134 or later; before that, all customers shared them and an id somebody else used was refused with a 409 `ConflictError`). Processes that run at the same time need different ids. Build the id from a prefix, the host name and a random suffix, generate it once, and keep it so every restart sends the same one:
 
 ```python
 import os
@@ -200,12 +200,14 @@ cancelled, which is what Ctrl+C does under `asyncio.run()`.
 
 `stop()` (sync) / `await worker.stop()` (async) drains the worker:
 
-1. It stops claiming new jobs. A claim that was already in flight is waited for and its
-   jobs join the drain, also when `stop()` runs in a signal handler. Jobs it returns after
-   the drain are given back without running the handler: `fail` puts them back into the queue,
-   which counts as a retry, and a job without retries left is fetched from the dead letter
-   queue again (`jobs.retry()`), which gives it all its retries anew. If the program ends
-   before that answer, such jobs wait for their lease to run out.
+1. It stops claiming new jobs. Jobs that were claimed but whose handler has not begun, also
+   those of a claim that was still in flight, are given back with `release`: they are queued
+   again at once and no retry is counted. They emit neither `job:started` nor `job:failed`.
+   This never takes longer than the time the stop has left. A server older than 0.1.134
+   cannot release: jobs of a claim in flight then run in the drain, and jobs it returns after
+   the drain are given back with `fail`, which counts as a retry (a job without retries left
+   is fetched from the dead letter queue again with `jobs.retry()`). If the program ends
+   before the claim is answered, such jobs wait for their lease to run out.
 2. Running handlers keep going for up to `shutdown_timeout` seconds. Their job
    heartbeats and the worker heartbeat keep running, so the leases stay valid.
    `ctx.signal` is **not** set yet.
@@ -216,7 +218,7 @@ cancelled, which is what Ctrl+C does under `asyncio.run()`.
    worker also cancels the task) and their jobs are failed with
    "Worker shutdown timeout", so they retry elsewhere. A sync handler thread cannot
    be killed: it keeps running but its late result is discarded.
-5. The worker deregisters last, once every claimed job has been completed or failed.
+5. The worker deregisters last, once every claimed job has been completed, failed or given back.
 
 `start()` returns only after `stop()` has finished, so it is safe to close the client
 right after `start()` returns, even when `stop()` ran on another thread. Set
@@ -224,6 +226,8 @@ right after `start()` returns, even when `stop()` ran on another thread. Set
 
 `stop()` may be called at any time and more than once:
 
+- before `start()` has begun (the thread or task that runs it has not got there yet), that
+  `start()` returns at once without registering; the one after it runs as usual;
 - while `start()` is still registering, the worker stops as soon as that is done;
 - from inside a job handler ("drain and quit") it returns at once, the handler finishes,
   its job is completed, and then the worker stops;

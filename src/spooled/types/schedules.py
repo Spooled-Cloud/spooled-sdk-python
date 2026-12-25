@@ -5,7 +5,7 @@ Schedule-related types.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,10 @@ class Schedule(ResponseModel):
     timeout_seconds: int
     is_active: bool
     last_run_at: datetime | None = None
+    # How the last run ended (backend 0.1.135+): ``running`` while its job has not
+    # ended, ``failed`` when the job was dead-lettered or cancelled or the run
+    # could not create one, None before the first run.
+    last_run_status: Literal["running", "success", "failed"] | str | None = None
     next_run_at: datetime | None = None
     run_count: int
     tags: JsonTags = None

@@ -111,7 +111,8 @@ client.close()
 `worker.stop()` stops claiming jobs, lets running handlers finish for up to
 `shutdown_timeout` seconds and still acks their results, then deregisters. A handler is only
 signalled (`ctx.signal`) and failed once it outlives that timeout or the job's own
-`timeout_seconds`. Without a SIGINT handler, Ctrl+C runs the same `stop()` inside `start()`
+`timeout_seconds`. Jobs the worker had claimed but not started when `stop()` was called are
+given back with `release`: they are queued again and no retry is counted. Without a SIGINT handler, Ctrl+C runs the same `stop()` inside `start()`
 before the `KeyboardInterrupt` propagates, and so does `sys.exit()` in a signal handler (the
 async worker does the same when its task is cancelled). See [docs/WORKER.md](docs/WORKER.md).
 
@@ -119,6 +120,22 @@ If you drive the worker endpoints yourself (`client.jobs.claim/complete/fail/hea
 send the `lease_id` from the claimed job on every `complete`, `fail` and `heartbeat`: the API
 requires it (422 without it) and applies the call only to the lease you hold. `SpooledWorker`
 does this for you.
+
+A job you claimed and are not going to run (shutting down, the wrong kind of machine) goes back
+with `release`. No retry is counted, unlike with `fail`:
+
+```python
+claimed = client.jobs.claim({"queue_name": "my-queue", "worker_id": "worker-1"})
+for job in claimed.jobs:
+    client.jobs.release(job.id, {"worker_id": "worker-1", "lease_id": job.lease_id})
+
+# The same over gRPC
+client.grpc.queue.release(job_id, "worker-1", lease_id=lease_id)
+```
+
+A release needs the lease: `ConflictError` with code `LEASE_EXPIRED` means the job is no longer
+yours. Spooled servers older than 0.1.134 have no `release`
+(`NotFoundError` over REST, `ServerError` over gRPC).
 
 ### Dates
 
@@ -242,6 +259,9 @@ schedule = client.schedules.create({
 
 print(f"Schedule created: {schedule.id}")
 print(f"Next run: {schedule.next_run_at}")
+
+# How the last run went: "running", "success", "failed", or None before the first run
+print(client.schedules.get(schedule.id).last_run_status)
 ```
 
 ## gRPC Support (High Performance)
@@ -289,10 +309,8 @@ Leases and streams (server behaviour):
   job now; the default (`retry=True`) retries it until `max_retries` is used up.
 - `workers.register(queue_name, hostname, worker_id=...)` takes an optional stable `worker_id`:
   registering the same id again after a restart updates that worker instead of adding one, and
-  without it the server generates one. Ids are global across all Spooled accounts (one another
-  account holds is a 409), so build it from a prefix, the host name and a random suffix,
-  generated once and kept: host names alone repeat across accounts (AWS default host names all
-  look like `ip-172-31-x-y`). See "Stable Worker Identity" in `docs/WORKER.md`.
+  without it the server generates one. Processes that run at the same time need different ids,
+  so build it from a prefix, the host name and a random suffix, generated once and kept. See "Stable Worker Identity" in `docs/WORKER.md`.
 
 Payloads over gRPC are `google.protobuf.Struct`, which has two limits that REST does not:
 
@@ -343,6 +361,12 @@ for event in realtime.events():
   subscription you get the events of the whole organization.
 - With a subscription you still get what belongs to no queue and no job, such as `ping` and
   `system.health`.
+- `events()` is read by one loop at a time: a second one on the same client, while the first is
+  waiting, raises `RuntimeError` on an `AsyncWebSocketClient`. To hand events to several
+  consumers, use handlers or pass them on from the one loop.
+- With `retry_first_connect=True`, `client.realtime()` also returns when the sign-in cannot be
+  made because the API is away (network, timeout, 429, 5xx); the client signs in when it
+  connects. A refused key raises at once.
 - Events are a live view, not a log: those published while the client is disconnected are lost.
 - Connect after a `fork()` (gunicorn, `multiprocessing`), not before. A forked process has the
   client without the thread that reads, and shares its socket with the parent.
@@ -486,7 +510,13 @@ It compares the signature in constant time and refuses deliveries older than 5 m
 | `client.health` | Health checks |
 | `client.admin` | Admin operations (requires admin_key) |
 
+Signing up and starting a paid plan (checkout) are not part of the SDK: they belong to the
+[website](https://spooled.cloud) and the dashboard.
+
 ### Worker Events
+
+Listeners may be plain functions or `async def`; the sync worker runs an async listener to
+its end before it goes on.
 
 | Event | Description |
 |-------|-------------|

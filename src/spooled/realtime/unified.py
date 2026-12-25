@@ -496,7 +496,8 @@ class SpooledRealtime:
 
         Runs before every (re)connect. The provider caches the JWT, so this is a
         cheap no-op until the token nears expiry; on failure the last known token
-        is kept and the normal connect/backoff path handles the error.
+        is kept and the normal connect/backoff path handles the error. Without one
+        (the sign-in never got through), the attempt fails with the provider's error.
         """
         provider = self._options.token_provider
         if provider is None:
@@ -505,6 +506,8 @@ class SpooledRealtime:
             token = provider()
         except Exception as e:  # noqa: BLE001 - keep the old token and let connect retry
             self._debug(f"Token provider failed: {e}", None)
+            if not self._options.token:  # no token yet: the attempt fails with this
+                raise
             return
         if token:
             self._options.token = token

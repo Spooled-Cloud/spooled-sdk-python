@@ -22,7 +22,7 @@ from spooled.errors import (
     is_lease_expired,
 )
 
-AckOperation = Literal["complete", "fail"]
+AckOperation = Literal["complete", "fail", "release"]
 
 # Errors from before a request leaves.
 _NEVER_SENT = (
@@ -43,6 +43,14 @@ def is_lease_lost(error: BaseException) -> bool:
     return not is_foreign_answer(error) and (
         is_lease_expired(error) or isinstance(error, NotFoundError)
     )
+
+
+def cannot_release(error: BaseException) -> bool:
+    """The server has no way to give a job back (backend before 0.1.134).
+
+    That is a 404 which is not its answer about a job.
+    """
+    return isinstance(error, NotFoundError) and "job not found" not in error.message.lower()
 
 
 def is_no_verdict(error: BaseException) -> bool:
@@ -79,6 +87,9 @@ def is_recorded(operation: AckOperation, error: BaseException, sent_before: bool
     if not sent_before:
         return False
     conflict = error.message.lower() if isinstance(error, ConflictError) else ""
+    if operation == "release":
+        # A job that was given back is not held, so the second try is refused.
+        return is_lease_expired(error)
     if operation == "complete":
         return "already completed" in conflict
     # Recording a failure takes the job away from the worker, so the answer to a

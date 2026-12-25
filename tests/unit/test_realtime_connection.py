@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import hashlib
 import json
 import socket
@@ -972,7 +971,7 @@ def test_a_timestamp_with_nine_digits() -> None:
     assert short.timestamp.microsecond == 500000
 
 
-def test_two_iterators_of_one_async_client_both_end(connect: Any) -> None:
+def test_a_second_iterator_of_one_async_client_is_refused(connect: Any) -> None:
     server, listener = connect("async-ws")
 
     async def count(seen: list[Any]) -> None:
@@ -981,29 +980,19 @@ def test_two_iterators_of_one_async_client_both_end(connect: Any) -> None:
 
     async def main() -> None:
         await listener.client.connect()
-        seen: list[list[Any]] = [[], []]
-        readers = [asyncio.ensure_future(count(part)) for part in seen]
+        seen: list[Any] = []
+        reader = asyncio.ensure_future(count(seen))
+        await asyncio.sleep(0.1)
+        with pytest.raises(RuntimeError, match="Another events"):
+            await count([])
         for number in range(200):
-            for stream in list(server.streams):
-                with contextlib.suppress(Exception):  # that connection was given up
-                    stream.send(created(f"job-{number}"))
-            if all(seen):
+            server.streams[-1].send(created(f"job-{number}"))
+            if seen:
                 break
             await asyncio.sleep(0.05)
-        assert all(seen)
-        count_before = -1
-        while count_before != sum(map(len, seen)):  # until both wait for data again
-            count_before = sum(map(len, seen))
-            await asyncio.sleep(0.2)
+        assert seen
+        assert len(server.streams) == 1
         await listener.client.disconnect()
-        _, pending = await asyncio.wait(readers, timeout=5)
-        for reader in pending:
-            reader.cancel()
-        assert not pending
-        for reader in readers:
-            reader.result()
-        for stream in server.streams:
-            await asyncio.get_running_loop().run_in_executor(None, stream.is_gone.wait, 5)
-            assert stream.is_gone.is_set()
+        await asyncio.wait_for(reader, 5)
 
     asyncio.run(main())

@@ -63,6 +63,15 @@ class WorkerSummary(ResponseModel):
     jobs_failed: int | None = None
 
 
+class ListWorkersParams(BaseModel):
+    """Which page of the workers to list (backend 0.1.135+)."""
+
+    limit: int | None = Field(default=None, ge=1, le=100)
+    offset: int | None = Field(default=None, ge=0)
+
+    model_config = {"extra": "forbid"}
+
+
 class RegisterWorkerParams(BaseModel):
     """Parameters for registering a worker.
 
@@ -70,10 +79,10 @@ class RegisterWorkerParams(BaseModel):
     upsert, so a worker that restarts reuses the same row, and re-registering
     an id you already own is not charged against the plan worker cap. Omit it
     and the server mints a UUID instead — but then every restart leaves the
-    previous row occupying the cap until the stale-worker reaper clears it
-    (~2 minutes), so a crash-looping worker on a tight plan can rate-limit
-    itself out of registering. An id owned by a different organization is
-    rejected with 409.
+    previous row occupying the cap until it has been silent for
+    90 seconds, so a crash-looping worker on a tight plan can rate-limit
+    itself out of registering. Ids belong to your organization (API 0.1.134 or
+    later; before that, one of another organization was refused with 409).
     """
 
     queue_name: str = Field(..., min_length=1, max_length=100)

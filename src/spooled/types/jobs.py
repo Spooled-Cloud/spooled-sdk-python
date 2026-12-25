@@ -131,6 +131,8 @@ class JobSummary(ResponseModel):
     # List/DLQ summaries send last_error (null when none).
     last_error: str | None = None
     created_at: datetime
+    # When the job last changed (backend 0.1.135+).
+    updated_at: datetime | None = None
     scheduled_at: datetime | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
@@ -358,6 +360,23 @@ class FailJobResponse(ResponseModel):
 
     success: bool
     error: str | None = None
+
+
+class ReleaseJobParams(BaseModel):
+    """Parameters for giving a claimed job back."""
+
+    # The worker that claimed the job.
+    worker_id: str
+    # ``lease_id`` of the claimed job.
+    lease_id: str
+
+    model_config = {"extra": "forbid"}
+
+
+class ReleaseJobResponse(ResponseModel):
+    """Response from giving a job back."""
+
+    success: bool
 
 
 class JobHeartbeatParams(BaseModel):

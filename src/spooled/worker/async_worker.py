@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from spooled._version import __version__
 from spooled.errors import ConflictError
 from spooled.types.jobs import ClaimedJob, coerce_fail_error
-from spooled.utils.acks import AckOperation
+from spooled.utils.acks import AckOperation, cannot_release
 from spooled.utils.http import call_limits
 from spooled.worker._common import (
     ACK_GRACE_SECONDS,
@@ -194,6 +194,10 @@ class AsyncSpooledWorker:
         self._ended: asyncio.Event | None = None
         # stop() was called while start() was still registering.
         self._stop_requested = False
+        # stop() was called before the first start() had begun.
+        self._stop_before_start = False
+        # When the running stop() has to be done.
+        self._stop_ends = math.inf
         # stop() does its work here, so that cancelling a caller cannot end it.
         self._stop_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
@@ -276,6 +280,11 @@ class AsyncSpooledWorker:
 
         if not self._handler:
             raise RuntimeError("No job handler registered. Call process() first.")
+
+        if self._stop_before_start:
+            self._stop_before_start = False
+            self._state = "stopped"
+            return
 
         self._state = "starting"
         self._stop_requested = False
@@ -408,16 +417,24 @@ class AsyncSpooledWorker:
         window is still acked with ``complete`` (or ``fail``) and its job heartbeat
         keeps the lease alive. Only handlers still running after the timeout are
         signalled through ``ctx.signal``, cancelled, and failed with "Worker
-        shutdown timeout". A claim already on the wire is waited for, and its
-        jobs join that drain. Jobs of a claim that is answered even later are
-        given back, so that another worker gets them. The worker deregisters last.
+        shutdown timeout". A claim already on the wire is waited for. Jobs that are
+        claimed but whose handler has not begun are not started but given back
+        (``release``), so that another worker gets them at once and no retry is
+        counted. With a backend before 0.1.134 they run like the others, or are
+        failed when the claim is answered after the drain. The worker deregisters
+        last.
 
-        Called while ``start()`` is still registering, it makes the worker stop
+        Called before the first ``start()`` has begun (a signal that comes early),
+        it makes that ``start()`` return without registering. Called while
+        ``start()`` is still registering, it makes the worker stop
         as soon as that is done. Called from a job handler it returns at once,
         because the drain waits for that very job. A second call waits for the
         first one, and cancelling a call does not cancel the stop.
         """
         from_handler = running_for.get() is self
+        if self._state == "idle":
+            self._stop_before_start = True
+            return
         if self._state == "starting":
             self._stop_requested = True
             if self._stopped_event is not None and not from_handler:
@@ -425,6 +442,7 @@ class AsyncSpooledWorker:
             return
         if self._state == "running":
             self._state = "stopping"
+            self._stop_ends = time.monotonic() + self._options.shutdown_timeout + ACK_GRACE_SECONDS
             if self._shutdown_event:
                 self._shutdown_event.set()
             self._stop_task = asyncio.create_task(self._drain())
@@ -571,7 +589,12 @@ class AsyncSpooledWorker:
                 if run is self._shutdown_event:
                     self._failed_claims = 0
 
-                for job in result.jobs:
+                jobs = list(result.jobs)
+                if run is not self._shutdown_event or (run is not None and run.is_set()):
+                    # What stays is what the server cannot take back.
+                    jobs = await self._release_jobs(jobs, worker_id)
+
+                for job in jobs:
                     active = None
                     if run is self._shutdown_event:
                         active = self._register_job(job, claimed_at)
@@ -595,6 +618,42 @@ class AsyncSpooledWorker:
                 self._claim_inflight = None
             if not done.done():
                 done.set_result(None)
+
+    async def _release_jobs(self, jobs: list[ClaimedJob], worker_id: str) -> list[ClaimedJob]:
+        """Give back jobs that a stop keeps from starting, side by side.
+
+        One try each, within the time the stop has left. Returns those the server
+        cannot take back. Of the others none may be run here: it was given back,
+        is not held any more, or nobody knows, and then its lease ends by itself.
+        """
+        left = self._stop_ends - time.monotonic()
+        if left <= 0:  # stop() has returned: nothing waits for this any more
+            left = MIN_ANSWER_SECONDS
+
+        async def release(job: ClaimedJob) -> bool:
+            if job.lease_id is None:  # a server this old cannot take it back
+                return True
+            try:
+                with call_limits(timeout=left, skip_retry=True):
+                    await self._client.jobs.release(
+                        job.id, {"worker_id": worker_id, "lease_id": job.lease_id}
+                    )
+            except Exception as e:
+                if cannot_release(e):
+                    return True
+                if self._debug:
+                    self._debug(f"Could not give job {job.id} back: {e}", None)
+            return False
+
+        if not jobs:
+            return []
+        tasks = [asyncio.create_task(release(job)) for job in jobs]
+        done, late = await asyncio.wait(tasks, timeout=left if math.isfinite(left) else None)
+        for task in late:
+            task.cancel()
+        return [
+            job for job, task in zip(jobs, tasks, strict=True) if task in done and task.result()
+        ]
 
     def _report(self, what: str, error: Exception) -> None:
         """Tell the application about a problem that is not a job's failure."""
@@ -825,7 +884,9 @@ class AsyncSpooledWorker:
         if worker_id is not None and active.started:
             await self._send_fail(active, worker_id, reason)
         elif worker_id is not None:
-            await self._send_fail(active, worker_id, UNSTARTED_CLAIM_ERROR, never_ran=True)
+            stopping = self._state != "running"
+            if not stopping or await self._release_jobs([active.job], worker_id):
+                await self._send_fail(active, worker_id, UNSTARTED_CLAIM_ERROR, never_ran=True)
         await self._cleanup_job(active)
 
     def _lease_left(self, active: ActiveJob) -> float:

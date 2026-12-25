@@ -66,12 +66,16 @@ class Server:
         #: Called with the operation and its running number; may raise or block.
         self.hook: Callable[[str, int], None] = lambda _operation, _number: None
         self.lock = threading.Lock()
+        #: False: an older server, which cannot take a claimed job back.
+        self.releases = False
 
     def handle(self, operation: str, args: tuple[Any, ...]) -> Any:
         with self.lock:
             self.calls.append((operation, args))
             number = self.count(operation)
         self.hook(operation, number)
+        if operation == "release" and not self.releases:
+            raise NotFoundError("Not Found")
         if operation == "register":
             return SimpleNamespace(id=f"worker-{number}", heartbeat_interval_secs=30)
         if operation == "claim":
@@ -122,6 +126,7 @@ class Harness:
                 fail=self._route("fail"),
                 heartbeat=self._route("heartbeat"),
                 retry=self._route("retry"),
+                release=self._route("release"),
             ),
         )
         kind = AsyncSpooledWorker if is_async else SpooledWorker

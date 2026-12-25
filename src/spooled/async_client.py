@@ -17,7 +17,7 @@ from spooled.config import (
     resolve_config,
     validate_config,
 )
-from spooled.errors import AuthenticationError, UnsupportedOperationError
+from spooled.errors import AuthenticationError, NetworkError, UnsupportedOperationError
 from spooled.resources.admin import AsyncAdminResource
 from spooled.resources.api_keys import AsyncApiKeysResource
 from spooled.resources.auth import AsyncAuthResource
@@ -337,6 +337,7 @@ class AsyncSpooledClient:
             >>> realtime.subscribe(SubscriptionFilter(queue="emails"))
         """
         try:
+            from spooled.realtime._core import is_final
             from spooled.realtime.unified import (
                 SpooledRealtime,
                 SpooledRealtimeOptions,
@@ -352,7 +353,14 @@ class AsyncSpooledClient:
         # repeated realtime() calls do not each hit the login endpoint. The
         # unified realtime client is synchronous: it reconnects on background
         # threads, which call back into this client for a fresh token below.
-        token = await self.get_jwt_token()
+        # With ``retry_first_connect`` an API that is away is no reason to fail:
+        # the connection asks for the token again on every attempt.
+        try:
+            token = await self.get_jwt_token()
+        except Exception as e:
+            if not retry_first_connect or is_final(e):
+                raise
+            token = ""
         loop = asyncio.get_running_loop()
 
         def is_on_loop() -> bool:
@@ -373,7 +381,10 @@ class AsyncSpooledClient:
             if is_on_loop():
                 # connect() called from async code: blocking on a coroutine of this
                 # very loop would deadlock, so reuse the newest token minted so far.
-                return self._cached_jwt or self._config.access_token or token
+                newest = self._cached_jwt or self._config.access_token or token
+                if not newest:  # the sign-in above never got through
+                    raise NetworkError("No realtime token yet")
+                return newest
             return asyncio.run_coroutine_threadsafe(self.get_jwt_token(), loop).result(30)
 
         options = SpooledRealtimeOptions(

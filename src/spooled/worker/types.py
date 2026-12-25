@@ -187,7 +187,7 @@ class SpooledWorkerOptions(BaseModel):
     ``worker_id`` is optional but recommended for long-lived deployments: a
     stable id turns registration into an upsert, so a restarting worker reuses
     its existing row instead of leaving the old one occupying the plan worker
-    cap until the stale-worker reaper clears it (~2 minutes). Leave it unset
+    cap until it has been silent for 90 seconds. Leave it unset
     and the server mints a UUID per registration, which is fine for one-off
     or short-lived workers.
     """

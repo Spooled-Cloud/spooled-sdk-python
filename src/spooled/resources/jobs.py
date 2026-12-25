@@ -32,6 +32,8 @@ from spooled.types.jobs import (
     ListJobsParams,
     PurgeDlqParams,
     PurgeDlqResponse,
+    ReleaseJobParams,
+    ReleaseJobResponse,
     RetryDlqParams,
     RetryDlqResponse,
 )
@@ -267,6 +269,36 @@ class JobsResource(BaseResource):
         )
         return FailJobResponse.model_validate(data)
 
+    def release(
+        self,
+        job_id: str,
+        params: ReleaseJobParams | dict[str, Any],
+    ) -> ReleaseJobResponse:
+        """Give a claimed job back without running it (backend 0.1.134+).
+
+        It can be claimed again at once and no retry is counted. Retried like
+        :meth:`complete`.
+
+        Raises:
+            ConflictError: ``LEASE_EXPIRED``, this worker does not hold the job
+                any more (a second release, for example).
+            NotFoundError: no such job, or an older server.
+
+        Example:
+            >>> for job in client.jobs.claim({"queue_name": "q", "worker_id": "w1"}).jobs:
+            ...     client.jobs.release(job.id, {"worker_id": "w1", "lease_id": job.lease_id})
+        """
+        if isinstance(params, dict):
+            params = ReleaseJobParams.model_validate(params)
+        data = self._http.post(
+            f"/jobs/{id_segment(job_id, 'job id')}/release",
+            params.model_dump(),
+            idempotent=True,
+            skip_circuit_breaker=True,
+            ack="release",
+        )
+        return ReleaseJobResponse.model_validate(data)
+
     def heartbeat(
         self,
         job_id: str,
@@ -426,6 +458,36 @@ class AsyncJobsResource(AsyncBaseResource):
             ack="fail",
         )
         return FailJobResponse.model_validate(data)
+
+    async def release(
+        self,
+        job_id: str,
+        params: ReleaseJobParams | dict[str, Any],
+    ) -> ReleaseJobResponse:
+        """Give a claimed job back without running it (backend 0.1.134+).
+
+        It can be claimed again at once and no retry is counted. Retried like
+        :meth:`complete`.
+
+        Raises:
+            ConflictError: ``LEASE_EXPIRED``, this worker does not hold the job
+                any more (a second release, for example).
+            NotFoundError: no such job, or an older server.
+
+        Example:
+            >>> for job in claimed.jobs:
+            ...     await client.jobs.release(job.id, {"worker_id": "w1", "lease_id": job.lease_id})
+        """
+        if isinstance(params, dict):
+            params = ReleaseJobParams.model_validate(params)
+        data = await self._http.post(
+            f"/jobs/{id_segment(job_id, 'job id')}/release",
+            params.model_dump(),
+            idempotent=True,
+            skip_circuit_breaker=True,
+            ack="release",
+        )
+        return ReleaseJobResponse.model_validate(data)
 
     async def heartbeat(
         self,
